@@ -250,3 +250,41 @@ def test_iwd_signal_recovers_from_an_error(iwd):
 
     iwd.diagnostics = diagnostics
     assert _iwd_rssi(iwd) == -50
+
+
+@pytest.mark.parametrize(
+    "code",
+    # of a missing or a not yet listening socket of a bus that restarts
+    [Gio.IOErrorEnum.NOT_FOUND, Gio.IOErrorEnum.CONNECTION_REFUSED],
+)
+def test_missing_bus_is_unavailable(monkeypatch, code):
+    def _fail(*_):
+        raise GLib.Error.new_literal(Gio.io_error_quark(), "no bus", code)
+
+    monkeypatch.setattr(Gio, "bus_get_sync", _fail)
+
+    with pytest.raises(DBusUnavailable, match="no bus"):
+        DBusFacade().call("/", "org.example.Test", "Method")
+
+
+@pytest.mark.parametrize(
+    ("backend", "name", "unavailable"),
+    [
+        (_wifi.IWDBackend, "org.freedesktop.DBus.Error.NotFound", True),
+        (_wifi.NetworkManagerBackend, "org.freedesktop.DBus.Error.UnknownMethod", True),
+        (_wifi.WPASupplicantBackend, "org.freedesktop.DBus.Error.UnknownMethod", True),
+        (_wifi.WPASupplicantBackend, "fi.w1.wpa_supplicant1.InterfaceUnknown", True),
+        (DBusFacade, "org.freedesktop.DBus.Error.ServiceUnknown", True),
+        (DBusFacade, "org.freedesktop.DBus.Error.UnknownMethod", False),
+        (_wifi.IWDBackend, "org.freedesktop.DBus.Error.AccessDenied", False),
+    ],
+)
+def test_vanished_objects_are_unavailable(backend, name, unavailable):
+    error = Gio.DBusError.new_for_dbus_error(name, "message")
+    assert backend(bus=object()).is_unavailable(error) is unavailable
+
+
+def test_iwd_station_that_vanishes_is_unavailable(iwd):
+    iwd.diagnostics = DBusUnavailable("not found")
+    # of the last scan
+    assert _iwd_rssi(iwd) == -70

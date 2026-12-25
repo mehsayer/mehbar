@@ -5,8 +5,8 @@ from gi.repository import Gio, GLib  # type: ignore
 
 
 class DBusUnavailable(Exception):
-    """The service, or an object of it, is not available at the moment, e.g.
-    the service is restarting or the device was removed."""
+    """The bus, the service, or an object of it, is not available at the
+    moment, e.g. the service is restarting or the device was removed."""
 
 
 # errors of the services and objects not being available at the moment
@@ -65,30 +65,32 @@ class DBusFacade:
         return self._bus
 
     def _connect(self) -> Gio.DBusConnection:
-        bus = Gio.bus_get_sync(self.BUS_TYPE, None)
+        try:
+            bus = Gio.bus_get_sync(self.BUS_TYPE, None)
 
-        # GLib keeps handing out the shared connection once it is closed
-        if bus.is_closed():
-            bus = Gio.DBusConnection.new_for_address_sync(
-                Gio.dbus_address_get_for_bus_sync(self.BUS_TYPE, None),
-                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
-                | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
-                None,
-                None,
-            )
+            # GLib keeps handing out the shared connection once it is closed
+            if bus.is_closed():
+                bus = Gio.DBusConnection.new_for_address_sync(
+                    Gio.dbus_address_get_for_bus_sync(self.BUS_TYPE, None),
+                    Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+                    | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                    None,
+                    None,
+                )
+        except GLib.Error as ex:
+            # e.g. the bus daemon is restarting
+            raise DBusUnavailable(f"cannot connect to D-Bus: {ex.message}") from ex
 
         # by default, the process gets SIGTERM once the connection is closed
         bus.set_exit_on_close(False)
         return bus
 
     def is_unavailable(self, ex: GLib.Error) -> bool:
+        if Gio.DBusError.get_remote_error(ex) in self.UNAVAILABLE_ERROR_NAMES:
+            return True
         if ex.domain == GLib.quark_to_string(Gio.DBusError.quark()):
             return ex.code in _UNAVAILABLE_DBUS_ERRORS
         if ex.domain == GLib.quark_to_string(Gio.io_error_quark()):
-            if ex.code == Gio.IOErrorEnum.DBUS_ERROR:
-                return (
-                    Gio.DBusError.get_remote_error(ex) in self.UNAVAILABLE_ERROR_NAMES
-                )
             return ex.code in _UNAVAILABLE_IO_ERRORS
         return False
 

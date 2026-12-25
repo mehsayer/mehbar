@@ -1,5 +1,7 @@
 # ruff: noqa: E402
 import logging
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import gi
@@ -12,35 +14,86 @@ from mehbar.exceptions import BarConfigError
 from mehbar.resource_manager import ResourceManager
 from mehbar.widget import BarWidget, HorizontalScroller, WidgetBase, WidgetContent
 
-from ._dbus_facade import DBusFacade, DBusUnavailable
-
 
 def format_time(seconds: int) -> str:
     t_min, t_sec = divmod(max(seconds, 0), 60)
     return f"{t_min}:{t_sec:02d}"
 
 
-class PlayerDBus(DBusFacade):
-    """Direct access to a player."""
+class PlayerDBus:
+    """Asynchronous D-Bus calls to a player, GTK main thread only.
+
+    Those of libplayerctl block until the player replies, up to 25 seconds if
+    it hangs. It also aborts the process when the `metadata` property is read
+    from a player that has none, or is gone."""
 
     OBJ_PATH = "/org/mpris/MediaPlayer2"
     PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
+    PROPS_IFACE = "org.freedesktop.DBus.Properties"
 
-    def __init__(self, player: Playerctl.Player):
-        super().__init__(svc=f"org.mpris.MediaPlayer2.{player.props.player_instance}")
+    def __init__(self, instance: str, source: Playerctl.Source):
+        self.svc = f"org.mpris.MediaPlayer2.{instance}"
+        self.bus_type = (
+            Gio.BusType.SYSTEM
+            if source == Playerctl.Source.DBUS_SYSTEM
+            else Gio.BusType.SESSION
+        )
 
-        if player.props.source != Playerctl.Source.DBUS_SYSTEM:
-            self.BUS_TYPE = Gio.BusType.SESSION
+    def _call(
+        self,
+        iface: str,
+        method: str,
+        args: GLib.Variant | None,
+        on_done: Callable[[Any, GLib.Error | None], None],
+    ):
+        """`on_done(reply, error)` is called later, one of them is `None`."""
 
-    def get_metadata(self) -> dict[str, Any]:
-        """Use this instead of the `metadata` property of the player: reading
-        it aborts the process if the player has no metadata or is gone."""
-        try:
-            metadata = self.get_prop(self.OBJ_PATH, self.PLAYER_IFACE, "Metadata")
-        except (DBusUnavailable, GLib.Error) as ex:
-            logging.debug("no metadata of player %s: %s", self.svc, ex)
-            return {}
-        return metadata if isinstance(metadata, dict) else {}
+        def _done(bus, result):
+            try:
+                reply = bus.call_finish(result)
+            except GLib.Error as ex:
+                on_done(None, ex)
+            else:
+                on_done(reply.unpack(), None)
+
+        Gio.bus_get_sync(self.bus_type, None).call(
+            self.svc,
+            self.OBJ_PATH,
+            iface,
+            method,
+            args,
+            None,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            -1,
+            None,
+            _done,
+        )
+
+    def get_props(self, on_done: Callable[[dict[str, Any], GLib.Error | None], None]):
+        """`on_done(props, error)` is called with the player properties."""
+
+        def _done(reply, error):
+            on_done(reply[0] if error is None else {}, error)
+
+        args = GLib.Variant("(s)", (self.PLAYER_IFACE,))
+        self._call(self.PROPS_IFACE, "GetAll", args, _done)
+
+    def _action_done(self, action: str, _reply, error: GLib.Error | None):
+        if error is not None:
+            logging.error("cannot perform action %s: %s", action, error.message)
+
+    def action(self, method: str, args: GLib.Variant | None = None):
+        self._call(self.PLAYER_IFACE, method, args, partial(self._action_done, method))
+
+    def set_shuffle(self, state: bool):
+        self._call(
+            self.PROPS_IFACE,
+            "Set",
+            GLib.Variant(
+                "(ssv)", (self.PLAYER_IFACE, "Shuffle", GLib.Variant("b", state))
+            ),
+            partial(self._action_done, "Shuffle"),
+        )
 
 
 class PlayerctlButton(WidgetBase):
@@ -82,6 +135,10 @@ class WidgetPlayerCtl(BarWidget):
 
     DEFAULT_SEEK_OFFSET = 10
     TICKER_STEP = 10
+
+    # for players that are not ready yet when they appear
+    PLAYER_ATTEMPTS = 5
+    PLAYER_RETRY_DELAY = 1
 
     TYPE = "playerctl"
     STATIC = True
@@ -151,6 +208,8 @@ class WidgetPlayerCtl(BarWidget):
             raise BarConfigError("'modules' must be a list")
 
         self.player: Playerctl.Player | None = None
+        # whether the player is stopped, nothing of it is shown then
+        self._stopped = True
         self.t_total = 0
         self._t_last = -1
         self.ticker = False
@@ -177,10 +236,10 @@ class WidgetPlayerCtl(BarWidget):
         self.manager.connect("name-appeared", self.guard(self._on_name_appeared))
         self.manager.connect("player-vanished", self.guard(self._on_player_vanished))
 
-        for player_name in self.manager.props.player_names:
-            self._init_player(player_name)
+        self._select(None)
 
-        self._select(self._best_player())
+        for player_name in self.manager.props.player_names:
+            self._on_name_appeared(self.manager, player_name)
 
         GLib.timeout_add(tick_ms, self.guard(self._tick))
 
@@ -200,6 +259,10 @@ class WidgetPlayerCtl(BarWidget):
         self.append(button)
         return button
 
+    @staticmethod
+    def _seek_args(seconds: float) -> GLib.Variant:
+        return GLib.Variant("(x)", (int(seconds * 10**6),))
+
     def _add_module(self, mod_type: str, module: dict[str, Any]):
         match mod_type:
             case "play_pause":
@@ -208,28 +271,28 @@ class WidgetPlayerCtl(BarWidget):
                 self.btn_play_pause = self._button(
                     "playerctl-play-pause",
                     self.label_play,
-                    "play_pause",
+                    "PlayPause",
                     alt_texts=(self.label_pause,),
                 )
             case "next":
-                self._button("playerctl-next", module.get("label", "next"), "next")
+                self._button("playerctl-next", module.get("label", "next"), "Next")
             case "previous":
                 self._button(
-                    "playerctl-previous", module.get("label", "prev"), "previous"
+                    "playerctl-previous", module.get("label", "prev"), "Previous"
                 )
             case "seek_back":
                 self._button(
                     "playerctl-seek-back",
                     module.get("label", "rw"),
-                    "seek",
-                    -self.seek_offset * 10**6,
+                    "Seek",
+                    self._seek_args(-self.seek_offset),
                 )
             case "seek_forward":
                 self._button(
                     "playerctl-seek-forward",
                     module.get("label", "ff"),
-                    "seek",
-                    self.seek_offset * 10**6,
+                    "Seek",
+                    self._seek_args(self.seek_offset),
                 )
             case "shuffle":
                 self.label_shuffle_on = module.get("label_on", "shuffle")
@@ -283,14 +346,52 @@ class WidgetPlayerCtl(BarWidget):
 
     # Players
 
-    def _init_player(
-        self, player_name: Playerctl.PlayerName
-    ) -> Playerctl.Player | None:
-        """Starts managing the player, unless it is filtered out."""
+    def _on_name_appeared(self, _manager, player_name: Playerctl.PlayerName):
         if self.player_names and player_name.name not in self.player_names:
-            return None
+            return
 
-        player = Playerctl.Player.new_from_name(player_name)
+        self._ask_player(player_name.instance, player_name.source)
+
+    def _ask_player(self, instance: str, source: Playerctl.Source, attempt: int = 1):
+        """Adds the player once it answers: creating a player blocks until it
+        does."""
+
+        def _answered(_props, error: GLib.Error | None):
+            if error is None:
+                self._add_player(instance)
+            elif attempt < self.PLAYER_ATTEMPTS:
+                # e.g. it has claimed its name, but is not ready yet
+                GLib.timeout_add_seconds(self.PLAYER_RETRY_DELAY, _retry)
+            else:
+                logging.warning("player %s: %s", instance, error.message)
+
+        def _retry() -> bool:
+            if self._find_name(instance) is not None:
+                self._ask_player(instance, source, attempt + 1)
+            return GLib.SOURCE_REMOVE
+
+        _retry = self.guard(_retry)
+        PlayerDBus(instance, source).get_props(self.guard(_answered))
+
+    def _find_name(self, instance: str) -> Playerctl.PlayerName | None:
+        """The name is only valid until the player vanishes."""
+        for player_name in self.manager.props.player_names:
+            if player_name.instance == instance:
+                return player_name
+        return None
+
+    def _add_player(self, instance: str):
+        # it may have exited, or appeared twice, meanwhile
+        if (player_name := self._find_name(instance)) is None or any(
+            p.props.player_instance == instance for p in self.manager.props.players
+        ):
+            return
+
+        try:
+            player = Playerctl.Player.new_from_name(player_name)
+        except GLib.Error as ex:
+            logging.warning("player %s: %s", instance, ex.message)
+            return
 
         player.connect("playback-status", self.guard(self._on_status))
         player.connect("metadata", self.guard(self._on_metadata))
@@ -300,9 +401,11 @@ class WidgetPlayerCtl(BarWidget):
         self.manager.manage_player(player)
 
         if not player.props.can_control:
-            logging.warning("player %s cannot be controlled", player_name.name)
+            logging.warning("player %s cannot be controlled", instance)
 
-        return player
+        # do not let e.g. a stopped browser tab hide the playing player
+        if self.player is None or self._takes_over(player.props.playback_status):
+            self._select(player)
 
     def _best_player(
         self, exclude: Playerctl.Player | None = None
@@ -318,54 +421,68 @@ class WidgetPlayerCtl(BarWidget):
 
         return players[0] if players else None
 
+    def _takes_over(self, status: Playerctl.PlaybackStatus) -> bool:
+        """Whether another player that has this status is to be shown."""
+        return status == Playerctl.PlaybackStatus.PLAYING or (
+            self._stopped and status == Playerctl.PlaybackStatus.PAUSED
+        )
+
+    @staticmethod
+    def _dbus(player: Playerctl.Player) -> PlayerDBus:
+        return PlayerDBus(player.props.player_instance, player.props.source)
+
     def _select(self, player: Playerctl.Player | None):
         """Shows the player, all of its state."""
         self.player = player
+        self._stopped = False
+
+        # of the previous player, until the metadata arrives
+        self._reset()
 
         if player is None:
             self._on_status(None, Playerctl.PlaybackStatus.STOPPED)
             return
 
-        props = player.props
+        self._on_volume(player, player.props.volume)
+        self._on_shuffle(player, player.props.shuffle)
+        self._on_status(player, player.props.playback_status)
 
-        self._show_metadata(PlayerDBus(player).get_metadata())
-        self._on_volume(player, props.volume)
-        self._on_shuffle(player, props.shuffle)
-        self._on_status(player, props.playback_status)
+        # not if it is stopped, or another one is shown instead
+        if self.player is player and not self._stopped:
 
-    def _on_name_appeared(self, _manager, player_name: Playerctl.PlayerName):
-        if (player := self._init_player(player_name)) is None:
-            return
+            def _show(props: dict[str, Any], error: GLib.Error | None):
+                if error is not None:
+                    logging.debug("no metadata of the player: %s", error.message)
+                self._on_metadata(player, props.get("Metadata"))
 
-        # do not let e.g. a stopped browser tab hide the playing player
-        if (
-            self.player is None
-            or player.props.playback_status == Playerctl.PlaybackStatus.PLAYING
-        ):
-            self._select(player)
+            self._dbus(player).get_props(self.guard(_show))
 
     def _on_player_vanished(self, _manager, player: Playerctl.Player):
         if player is self.player:
             self._select(self._best_player(exclude=player))
 
-    def _player_call(self, method: str, *args):
+    def _player_call(self, method: str, args: GLib.Variant | None = None):
         if self.player is not None:
-            try:
-                getattr(self.player, method)(*args)
-            except GLib.Error as ex:
-                logging.error("cannot perform action %s: %s", method, ex.message)
+            self._dbus(self.player).action(method, args)
 
     def _toggle_shuffle(self):
         if self.player is not None:
-            self._player_call("set_shuffle", not self.player.props.shuffle)
+            self._dbus(self.player).set_shuffle(not self.player.props.shuffle)
 
     # Player signals
 
-    def _on_metadata(self, player: Playerctl.Player, metadata: GLib.Variant | None):
-        if player is self.player:
-            self._show_metadata(metadata.unpack() if metadata is not None else {})
+    def _on_metadata(
+        self, player: Playerctl.Player, metadata: GLib.Variant | dict | None
+    ):
+        # some players clear their metadata when they stop
+        if player is not self.player or self._stopped:
+            return
 
-    def _show_metadata(self, meta: dict[str, Any]):
+        if isinstance(metadata, GLib.Variant):
+            metadata = metadata.unpack()
+
+        meta = metadata or {}
+
         artists = meta.get("xesam:artist")
         artist = artists[0] if artists else "Unknown Artist"
         album = meta.get("xesam:album") or "Unknown Album"
@@ -379,6 +496,8 @@ class WidgetPlayerCtl(BarWidget):
 
         if self.h_adj is not None:
             self.h_adj.set_value(0)
+
+        self._show_time()
 
     def _on_volume(self, player: Playerctl.Player, volume: float):
         if player is self.player and self.btn_volume is not None:
@@ -400,9 +519,14 @@ class WidgetPlayerCtl(BarWidget):
         self, player: Playerctl.Player | None, status: Playerctl.PlaybackStatus
     ):
         if player is not None and player is not self.player:
-            if status == Playerctl.PlaybackStatus.PLAYING:
+            if self._takes_over(status):
                 # follow the player that started playing
                 self._select(player)
+            return
+
+        if self._stopped and status != Playerctl.PlaybackStatus.STOPPED:
+            # show again what was reset
+            self._select(player)
             return
 
         self._t_last = -1
@@ -416,13 +540,23 @@ class WidgetPlayerCtl(BarWidget):
             self._show_play_button(True)
             self._show_time()
         else:
+            self._stopped = True
+            other = self._best_player(exclude=player)
+
+            if other is not None and self._takes_over(other.props.playback_status):
+                self._select(other)
+                return
+
             self.set_visible(self.always_show)
             self._show_play_button(True)
-            self.t_total = 0
+            self._reset()
 
-            for button in (self.btn_title, self.btn_time, self.btn_volume):
-                if button is not None:
-                    button.reset()
+    def _reset(self):
+        self.t_total = 0
+
+        for button in (self.btn_title, self.btn_time, self.btn_volume):
+            if button is not None:
+                button.reset()
 
     def _show_play_button(self, is_play: bool):
         if self.btn_play_pause is not None:

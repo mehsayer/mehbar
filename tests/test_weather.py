@@ -1,3 +1,5 @@
+import http.client
+
 import pytest
 
 from mehbar._widgets._weather import (
@@ -188,3 +190,34 @@ def test_weather_requests_are_cached(make_res_mgr, tmp_path, monkeypatch):
     restarted = _widget()
     cached = restarted.cache.load()
     assert cached is not None and cached[1].temp == 20.0
+
+
+@pytest.mark.display
+@pytest.mark.parametrize(
+    "error",
+    [
+        http.client.IncompleteRead(b"{", 100),
+        http.client.BadStatusLine("nonsense"),
+        # a reply of another shape
+        AttributeError("'list' object has no attribute 'get'"),
+    ],
+)
+def test_broken_reply_keeps_the_weather(
+    make_res_mgr, tmp_path, monkeypatch, caplog, error
+):
+    import anyio
+
+    from mehbar._widgets.weather import WidgetWeather
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+    def _fetch(self, lat, lon):
+        raise error
+
+    monkeypatch.setattr(OpenMeteo, "fetch", _fetch)
+    res_mgr = make_res_mgr(
+        '[end.w]\ntype = "weather"\ninterval = 60\nlatitude = 47.27\nlongitude = 11.39'
+    )
+
+    anyio.run(WidgetWeather("w", res_mgr)._update)
+    assert "cannot get the weather" in caplog.text

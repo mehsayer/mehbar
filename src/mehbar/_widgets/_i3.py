@@ -23,16 +23,24 @@ def not_running(ex: Exception) -> bool:
     return type(ex) is Exception and "socket path" in str(ex)
 
 
+def _valid_utf8(payload: bytes) -> bytes:
+    """Titles of X11 windows are passed on as they are, in any encoding."""
+    return payload.decode("utf-8", "replace").encode()
+
+
 class _WaitAllSocket:
     """Makes `recv(n)` of a blocking socket return all `n` bytes, unless the
     connection is closed. i3ipc reads each event with a single `recv()`,
-    which may return only a part of a large event."""
+    which may return only a part of a large event. Makes sure that events
+    are valid UTF-8."""
 
     def __init__(self, sock: socket.socket):
         self._sock = sock
 
     def recv(self, size: int) -> bytes:
-        return self._sock.recv(size, socket.MSG_WAITALL)
+        data = self._sock.recv(size, socket.MSG_WAITALL)
+        # headers have binary fields
+        return data if data.startswith(_MAGIC) else _valid_utf8(data)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._sock, name)
@@ -46,6 +54,9 @@ class I3Connection(Connection):
     request is unusable, `main()` raises then."""
 
     REQUEST_TIMEOUT = 5
+
+    # of the request that waits for a reply
+    _request_timeout: asyncio.Timeout | None = None
 
     async def connect(self) -> "I3Connection":
         await super().connect()
@@ -78,7 +89,8 @@ class I3Connection(Connection):
                 raise ConnectionError("i3/sway connection is broken") from self._broken
 
             try:
-                async with asyncio.timeout(self.REQUEST_TIMEOUT):
+                async with asyncio.timeout(self.REQUEST_TIMEOUT) as timeout:
+                    self._request_timeout = timeout
                     await self._loop.sock_sendall(
                         self._cmd_socket, _pack(message_type, payload)
                     )
@@ -89,7 +101,7 @@ class I3Connection(Connection):
                     if magic != _MAGIC or reply_type != message_type.value:
                         raise ConnectionError("unexpected reply from i3/sway")
 
-                    return await self._recv_exactly(length)
+                    return _valid_utf8(await self._recv_exactly(length))
             except BaseException as ex:
                 # e.g. a timeout or a cancellation: the reply would be read
                 # as the reply to the next request
@@ -102,6 +114,8 @@ class I3Connection(Connection):
                 if isinstance(ex, OSError) and not isinstance(ex, ConnectionError):
                     raise ConnectionError(f"i3/sway request failed: {ex}") from ex
                 raise
+            finally:
+                self._request_timeout = None
 
     def main_quit(self, _error=None):
         # e.g. `main()` was cancelled on exit
@@ -111,21 +125,33 @@ class I3Connection(Connection):
         super().main_quit(_error)
 
     def close(self):
-        try:
-            self._loop.remove_reader(self._sub_fd)
-        except (
-            AttributeError,
-            ValueError,
-            RuntimeError,
-        ):  # never connected, or closed loop
-            pass
+        # there is no reply to wait for
+        if self._request_timeout is not None:
+            try:
+                self._request_timeout.reschedule(self._loop.time())
+            except RuntimeError:  # it has just expired
+                pass
 
         for sock in (
             getattr(self, "_cmd_socket", None),
             getattr(self, "_sub_socket", None),
         ):
-            if sock is not None:
-                sock.close()
+            if sock is None:
+                continue
+
+            # the event loop would take the next socket or pipe with the same
+            # descriptor for this one, and never watch it
+            try:
+                self._loop.remove_reader(sock.fileno())
+                self._loop.remove_writer(sock.fileno())
+            except (
+                AttributeError,
+                ValueError,
+                RuntimeError,
+            ):  # never connected, closed already, or closed loop
+                pass
+
+            sock.close()
 
 
 class I3WidgetMixin:

@@ -135,7 +135,12 @@ class NetworkManagerMixin(DBusFacade):
     ACT_CONN_IFACE = "org.freedesktop.NetworkManager.Connection.Active"
 
     UNAVAILABLE_ERROR_NAMES = frozenset(
-        {"org.freedesktop.NetworkManager.UnknownDevice"}
+        {
+            "org.freedesktop.NetworkManager.UnknownDevice",
+            # an object that is gone, e.g. the previous access point: all of
+            # the methods used exist
+            "org.freedesktop.DBus.Error.UnknownMethod",
+        }
     )
 
     def get_device(self, iface: str) -> tuple[str, dict[str, Any]]:

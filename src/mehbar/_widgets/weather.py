@@ -1,6 +1,7 @@
 import logging
 import time
 import urllib.error
+from http.client import HTTPException
 
 import anyio
 
@@ -57,7 +58,16 @@ class WidgetWeather(WidgetBase):
     )
 
     # network errors, unexpected replies
-    FETCH_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError)
+    FETCH_ERRORS = (
+        OSError,
+        # e.g. the connection was lost in the middle of a reply
+        HTTPException,
+        ValueError,
+        KeyError,
+        IndexError,
+        TypeError,
+        AttributeError,
+    )
 
     def __init__(self, name: str, res_mgr: ResourceManager):
         super().__init__(name, res_mgr)

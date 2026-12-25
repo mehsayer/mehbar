@@ -1,3 +1,4 @@
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -6,35 +7,124 @@ from gi.repository import Gio, GLib
 playerctl = pytest.importorskip(
     "mehbar._widgets.playerctl", exc_type=(ImportError, ValueError)
 )
-DBusUnavailable = playerctl.DBusUnavailable
+PlayerDBus = playerctl.PlayerDBus
 Source = playerctl.Playerctl.Source
+Status = playerctl.Playerctl.PlaybackStatus
+
+PLAYER_XML = """<node><interface name="org.mpris.MediaPlayer2.Player">
+<property name="Metadata" type="a{sv}" access="read"/>
+<property name="Shuffle" type="b" access="readwrite"/>
+<method name="PlayPause"/>
+<method name="Seek"><arg type="x" direction="in"/></method>
+</interface></node>"""
 
 
-class _Props(SimpleNamespace):
-    @property
-    def metadata(self):
-        raise AssertionError("this aborts the process if there is no metadata")
+def _wait_for(condition, timeout=5):
+    context = GLib.MainContext.default()
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        context.iteration(False)
+        time.sleep(0.001)
 
 
-def _player(source=Source.DBUS_SESSION):
-    return SimpleNamespace(props=_Props(player_instance="mpv.instance1", source=source))
+# D-Bus calls, to a player at the other end of a private connection
 
 
 @pytest.fixture
-def reply(monkeypatch):
-    calls = []
+def bus_player(tmp_path, monkeypatch):
+    """Records calls, and replies to them unless `hangs` is set."""
+    player = SimpleNamespace(calls=[], hangs=False, pending=[], connection=None)
+    interface = Gio.DBusNodeInfo.new_for_xml(PLAYER_XML).interfaces[0]
 
-    def _set(result):
-        def _call(self, obj, iface, method, args=None, reply_type=None):
-            calls.append((self.BUS_TYPE, self.svc, obj, *args.unpack()))
-            if isinstance(result, Exception):
-                raise result
-            return (result,)
+    def _on_call(_conn, _sender, _path, _iface, method, args, invocation):
+        player.calls.append((method, *args.unpack()))
+        if player.hangs:
+            player.pending.append(invocation)
+        else:
+            invocation.return_value(None)
 
-        monkeypatch.setattr(playerctl.PlayerDBus, "call", _call)
-        return calls
+    def _on_get(_conn, _sender, _path, _iface, prop):
+        if prop == "Shuffle":
+            return GLib.Variant("b", False)
+        return GLib.Variant("a{sv}", {"xesam:title": GLib.Variant("s", "Title")})
 
-    return _set
+    def _on_set(_conn, _sender, _path, _iface, prop, value):
+        player.calls.append((prop, value.unpack()))
+        return True
+
+    def _on_connection(_server, connection):
+        connection.register_object(
+            PlayerDBus.OBJ_PATH, interface, _on_call, _on_get, _on_set
+        )
+        player.connection = connection
+        return True
+
+    address = f"unix:path={tmp_path / 'bus'}"
+    server = Gio.DBusServer.new_sync(
+        address, Gio.DBusServerFlags.NONE, Gio.dbus_generate_guid(), None, None
+    )
+    server.connect("new-connection", _on_connection)
+    server.start()
+
+    # not synchronously, the server needs the main loop as well
+    connected = []
+    Gio.DBusConnection.new_for_address(
+        address,
+        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT,
+        None,
+        None,
+        lambda _source, result: connected.append(result),
+    )
+    _wait_for(lambda: connected and player.connection is not None)
+    client = Gio.DBusConnection.new_for_address_finish(connected[0])
+    monkeypatch.setattr(Gio, "bus_get_sync", lambda *_: client)
+
+    yield player
+
+    client.close(None, None)
+    server.stop()
+
+
+def test_player_calls(bus_player, caplog):
+    dbus = PlayerDBus("mpv", Source.DBUS_SESSION)
+    replies = []
+
+    dbus.get_props(lambda *reply: replies.append(reply))
+    dbus.action("PlayPause")
+    dbus.action("Seek", playerctl.WidgetPlayerCtl._seek_args(-2.5))
+    dbus.set_shuffle(True)
+    _wait_for(lambda: len(bus_player.calls) == 3 and replies)
+
+    assert bus_player.calls == [("PlayPause",), ("Seek", -2500000), ("Shuffle", True)]
+    assert replies == [({"Metadata": {"xesam:title": "Title"}, "Shuffle": False}, None)]
+    assert not caplog.records
+
+
+def test_hung_player_does_not_block(bus_player):
+    bus_player.hangs = True
+    dbus = PlayerDBus("mpv", Source.DBUS_SESSION)
+
+    started = time.monotonic()
+    dbus.action("PlayPause")
+    assert time.monotonic() - started < 0.5
+
+    _wait_for(lambda: bus_player.pending)
+    bus_player.pending.pop().return_value(None)
+
+
+def test_failed_calls_are_reported(bus_player, caplog):
+    dbus = PlayerDBus("mpv", Source.DBUS_SESSION)
+    dbus.OBJ_PATH = "/gone"
+    replies = []
+
+    dbus.get_props(lambda *reply: replies.append(reply))
+    dbus.action("PlayPause")
+    _wait_for(lambda: replies and caplog.records)
+
+    ((props, error),) = replies
+    assert props == {} and isinstance(error, GLib.Error)
+    assert "cannot perform action PlayPause" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -44,55 +134,278 @@ def reply(monkeypatch):
         (Source.DBUS_SYSTEM, Gio.BusType.SYSTEM),
     ],
 )
-def test_metadata_is_read_from_the_player(reply, source, bus_type):
-    calls = reply({"xesam:title": "Title"})
+def test_player_address(source, bus_type):
+    dbus = PlayerDBus("mpv.instance1", source)
+    assert dbus.svc == "org.mpris.MediaPlayer2.mpv.instance1"
+    assert dbus.bus_type == bus_type
 
-    metadata = playerctl.PlayerDBus(_player(source)).get_metadata()
 
-    assert metadata == {"xesam:title": "Title"}
-    assert calls == [
-        (
-            bus_type,
-            "org.mpris.MediaPlayer2.mpv.instance1",
-            "/org/mpris/MediaPlayer2",
-            "org.mpris.MediaPlayer2.Player",
-            "Metadata",
+# The widget, with fake players
+
+
+class _Props(SimpleNamespace):
+    @property
+    def metadata(self):
+        raise AssertionError("aborts the process if there is no metadata")
+
+
+class _Player:
+    def __init__(self, name, status, title="Title"):
+        self.meta = {"xesam:title": title, "mpris:length": 60 * 10**6}
+        self.handlers = {}
+        self.props = _Props(
+            player_instance=name,
+            source=Source.DBUS_SESSION,
+            playback_status=status,
+            volume=0.5,
+            shuffle=False,
+            position=0,
+            can_control=True,
         )
-    ]
+
+    def connect(self, signal, handler):
+        self.handlers[signal] = handler
+
+    def set_status(self, status):
+        self.props.playback_status = status
+        self.handlers["playback-status"](self, status)
+
+    def set_metadata(self, meta):
+        self.meta = meta
+        self.handlers["metadata"](self, meta)
 
 
-@pytest.mark.parametrize(
-    "result",
-    [
-        # the player has exited, or does not answer
-        DBusUnavailable("gone"),
-        # there is no such property, or playerctld has no player
-        GLib.Error.new_literal(
-            Gio.DBusError.quark(), "no such property", Gio.DBusError.INVALID_ARGS
-        ),
-        "not a mapping",
-    ],
-)
-def test_missing_metadata_is_empty(reply, result):
-    reply(result)
-    assert playerctl.PlayerDBus(_player()).get_metadata() == {}
+class _Session:
+    """The session bus with its players, a stand-in for Playerctl."""
+
+    PlaybackStatus = Status
+    Source = Source
+
+    def __init__(self):
+        self.players = {}
+        self.managed = []
+        self.handlers = {}
+        # calls to players: (player, callback)
+        self.requests = []
+        self.Player = SimpleNamespace(new_from_name=self._new_player)
+        self.PlayerManager = lambda: self
+
+    # Playerctl.PlayerManager
+
+    @property
+    def props(self):
+        names = [
+            SimpleNamespace(instance=n, name=n.partition(".")[0], source=p.props.source)
+            for n, p in self.players.items()
+        ]
+        return SimpleNamespace(player_names=names, players=list(self.managed))
+
+    def connect(self, signal, handler):
+        self.handlers[signal] = handler
+
+    def manage_player(self, player):
+        self.managed.append(player)
+
+    def _new_player(self, player_name):
+        return self.players[player_name.instance]
+
+    # tests
+
+    def request(self, dbus, on_done):
+        self.requests.append((dbus.svc.rpartition("MediaPlayer2.")[2], on_done))
+
+    def answer(self, error=None):
+        """Answers all requests."""
+        requests, self.requests = self.requests, []
+        for name, on_done in requests:
+            if error is not None or name not in self.players:
+                on_done({}, error or GLib.Error("gone"))
+            else:
+                on_done({"Metadata": self.players[name].meta}, None)
+
+    def add(self, name, status, **kwargs):
+        player = self.players[name] = _Player(name, status, **kwargs)
+        if "name-appeared" in self.handlers:
+            self.handlers["name-appeared"](self, self.props.player_names[-1])
+        return player
+
+    def remove(self, name):
+        player = self.players.pop(name)
+        self.managed.remove(player)
+        self.handlers["player-vanished"](self, player)
 
 
-def test_selecting_a_player_does_not_read_its_metadata_property(reply):
-    reply(GLib.Error("gone"))
-    shown = []
-    player = _player()
-    player.props.volume = 1.0
-    player.props.shuffle = False
-    player.props.playback_status = playerctl.Playerctl.PlaybackStatus.PLAYING
-
-    widget = SimpleNamespace(
-        _show_metadata=shown.append,
-        _on_volume=lambda *_: None,
-        _on_shuffle=lambda *_: None,
-        _on_status=lambda *_: None,
+@pytest.fixture
+def session(monkeypatch):
+    session = _Session()
+    monkeypatch.setattr(playerctl, "Playerctl", session)
+    monkeypatch.setattr(
+        PlayerDBus, "get_props", lambda dbus, on_done: session.request(dbus, on_done)
     )
-    playerctl.WidgetPlayerCtl._select(widget, player)
+    return session
 
-    assert shown == [{}]
-    assert widget.player is player
+
+@pytest.fixture
+def make_widget(make_res_mgr, session):
+    def _make(options=""):
+        res_mgr = make_res_mgr(
+            f'[start.p]\ntype = "playerctl"\n{options}\n'
+            '[[start.p.modules]]\ntype = "title"\nlabel_format = "{title}"\n'
+            'label_empty = "---"\n'
+            '[[start.p.modules]]\ntype = "time"\n'
+        )
+        return playerctl.WidgetPlayerCtl("p", res_mgr)
+
+    return _make
+
+
+def _shown(widget):
+    return widget.btn_title.label.get_label(), widget.btn_time.label.get_label()
+
+
+EMPTY = ("---", "--:--")
+
+
+@pytest.mark.display
+def test_player_is_shown_once_it_answers(session, make_widget):
+    session.add("mpv", Status.PLAYING)
+    widget = make_widget()
+    # not even created: that blocks if it hangs
+    assert not session.managed
+    assert _shown(widget) == EMPTY
+
+    session.answer()
+    session.answer()
+    assert _shown(widget) == ("Title", "0:00/1:00")
+
+
+@pytest.mark.display
+def test_player_that_is_not_ready_is_asked_again(session, make_widget, monkeypatch):
+    retries = []
+    widget = make_widget()
+    monkeypatch.setattr(
+        GLib, "timeout_add_seconds", lambda _delay, func: retries.append(func)
+    )
+    session.add("mpv", Status.PLAYING)
+    session.answer(GLib.Error("no such object"))
+    assert not session.managed
+
+    retries.pop()()
+    session.answer()
+    session.answer()
+    assert _shown(widget)[0] == "Title"
+
+    # not forever
+    session.add("hung", Status.PLAYING)
+    session.answer(GLib.Error("timeout"))
+    attempts = 1
+    while retries:
+        retries.pop()()
+        session.answer(GLib.Error("timeout"))
+        attempts += 1
+    assert attempts == widget.PLAYER_ATTEMPTS
+
+    # nor if it is gone
+    session.add("short", Status.PLAYING)
+    session.answer(GLib.Error("no such object"))
+    del session.players["short"]
+    retries.pop()()
+    assert not session.requests
+
+
+@pytest.mark.display
+def test_player_without_metadata(session, make_widget):
+    widget = make_widget()
+    session.add("mpv", Status.PLAYING)
+    session.answer()
+    session.answer(GLib.Error("no such property"))
+
+    assert widget.player is session.players["mpv"]
+    assert _shown(widget)[0] == "Unknown Title"
+
+
+@pytest.mark.display
+def test_playing_the_same_track_again(session, make_widget):
+    widget = make_widget()
+    player = session.add("mpv", Status.PLAYING)
+    session.answer()
+    session.answer()
+
+    player.set_status(Status.STOPPED)
+    # some players clear it, that is not an unknown track
+    player.handlers["metadata"](player, {})
+    assert _shown(widget) == EMPTY
+
+    # only the status changes
+    player.set_status(Status.PLAYING)
+    session.answer()
+    assert _shown(widget) == ("Title", "0:00/1:00")
+
+
+@pytest.mark.display
+@pytest.mark.parametrize("status", [Status.PLAYING, Status.PAUSED])
+def test_other_player_is_shown_when_one_stops(session, make_widget, status):
+    widget = make_widget()
+    other = session.add("other", status, title="Other")
+    first = session.add("first", Status.PLAYING, title="First")
+    session.answer()
+    session.answer()
+    first.set_status(Status.PAUSED)
+    first.set_status(Status.PLAYING)
+    session.answer()
+    widget._select(first)
+    session.answer()
+    assert _shown(widget)[0] == "First"
+
+    first.set_status(Status.STOPPED)
+    session.answer()
+    assert widget.player is other
+    assert _shown(widget)[0] == "Other"
+
+
+@pytest.mark.display
+def test_stopped_and_paused_players(session, make_widget):
+    widget = make_widget()
+    stopped = session.add("stopped", Status.STOPPED)
+    session.answer()
+    assert widget.player is stopped
+    assert not session.requests and _shown(widget) == EMPTY
+
+    paused = session.add("paused", Status.PAUSED, title="Paused")
+    session.answer()
+    session.answer()
+    assert widget.player is paused
+    # there are no ticks while it is paused
+    assert _shown(widget) == ("Paused", "0:00/1:00")
+
+    # does not hide a paused one
+    session.add("another", Status.STOPPED)
+    session.answer()
+    assert widget.player is paused
+
+    session.remove("paused")
+    assert widget.player in session.managed
+    assert _shown(widget) == EMPTY
+
+
+@pytest.mark.display
+def test_late_metadata_of_another_player_is_ignored(session, make_widget):
+    widget = make_widget()
+    session.add("slow", Status.PLAYING, title="Slow")
+    session.answer()
+    slow_requests, session.requests = session.requests, []
+
+    session.add("mpv", Status.PLAYING)
+    session.answer()
+    session.answer()
+    slow_requests[0][1]({"Metadata": {"xesam:title": "Slow"}}, None)
+    assert _shown(widget)[0] == "Title"
+
+
+@pytest.mark.display
+def test_ignored_players_are_not_asked(session, make_widget):
+    make_widget('player_names = ["mpv"]')
+    session.add("firefox.instance1", Status.PLAYING)
+    assert not session.requests
+    session.add("mpv.instance1", Status.PLAYING)
+    assert len(session.requests) == 1

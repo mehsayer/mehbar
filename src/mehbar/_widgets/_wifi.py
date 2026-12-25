@@ -108,7 +108,13 @@ class WPASupplicantBackend(DBusFacade, WifiInfoQuery):
     IFACE_NETWORK = "fi.w1.wpa_supplicant1.Network"
     IFACE_BSS = "fi.w1.wpa_supplicant1.BSS"
 
-    UNAVAILABLE_ERROR_NAMES = frozenset({"fi.w1.wpa_supplicant1.InterfaceUnknown"})
+    UNAVAILABLE_ERROR_NAMES = frozenset(
+        {
+            "fi.w1.wpa_supplicant1.InterfaceUnknown",
+            # an object that is gone, e.g. the previous access point
+            "org.freedesktop.DBus.Error.UnknownMethod",
+        }
+    )
 
     def get_info_(self, iface: str, options: NetOptions) -> WifiInfo:
         info = WifiInfo(iface, None, None, None)
@@ -184,6 +190,9 @@ class IWDBackend(DBusFacade, WifiInfoQuery):
     STATION_DIAG_IFACE = "net.connman.iwd.StationDiagnostic"
     NETWORK_IFACE = "net.connman.iwd.Network"
 
+    # an object or interface that is gone
+    UNAVAILABLE_ERROR_NAMES = frozenset({"org.freedesktop.DBus.Error.NotFound"})
+
     def _get_rssi(
         self, stn_path: str, conn_netw: str, has_diagnostics: bool
     ) -> int | None:
@@ -196,11 +205,9 @@ class IWDBackend(DBusFacade, WifiInfoQuery):
                 )
                 if (rssi := diag.get("RSSI")) is not None:
                     return rssi
-            except DBusUnavailable:
-                raise
-            except GLib.Error as ex:
+            except (DBusUnavailable, GLib.Error) as ex:
                 # e.g. disconnected meanwhile
-                logging.debug("no iwd diagnostics: %s", ex.message)
+                logging.debug("no iwd diagnostics: %s", ex)
 
         (networks,) = self.call(
             stn_path, self.STATION_IFACE, "GetOrderedNetworks", None, "(a(on))"

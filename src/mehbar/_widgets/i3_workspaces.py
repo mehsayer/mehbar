@@ -50,21 +50,24 @@ class WorkspaceState:
 
 
 class I3WorkspaceButton(WidgetBase):
-    def __init__(self, ws_name: str, parent: "WidgetI3Workspaces"):
+    def __init__(self, parent: "WidgetI3Workspaces"):
         super().__init__(
-            ws_name,
+            "",
             parent.res_mgr,
             {"label": parent.button_label, "ramp": parent.button_ramp},
         )
 
-        self.ws_name = ws_name
         self.add_css_class("i3-workspace")
-        self.onclick_call(1, self.run_soon, parent.switch_to, ws_name)
+        self.onclick_call(1, lambda: self.run_soon(parent.switch_to, self.widget_name))
 
     RAMP_BY_STATE = True
 
     def update(self, state: WorkspaceState):
         """Must be called from GTK main thread."""
+        if state.name != self.widget_name:
+            self.widget_name = state.name
+            self.set_name(state.name)
+
         self.apply_content(
             self.get_content(state.ramp_level, name=state.label, num=state.num)
         )
@@ -118,6 +121,10 @@ class WidgetI3Workspaces(I3WidgetMixin, RewriteMixin, BarWidget):
 
         # GTK main thread only
         self._buttons: dict[str, I3WorkspaceButton] = {}
+        # of removed workspaces, reused for new ones: event controllers keep
+        # their button alive, and without them Python might free the button on
+        # the event loop thread
+        self._spare_buttons: list[I3WorkspaceButton] = []
         self._updater = IdleUpdater(self.guard(self._apply_states))
 
         # event loop thread only
@@ -212,14 +219,20 @@ class WidgetI3Workspaces(I3WidgetMixin, RewriteMixin, BarWidget):
 
         for ws_name in list(self._buttons):
             if ws_name not in wanted:
-                self.box.remove(self._buttons.pop(ws_name))
+                button = self._buttons.pop(ws_name)
+                self.box.remove(button)
+                self._spare_buttons.append(button)
 
         prev_button = None
         focused_button = None
 
         for state in states:
             if (button := self._buttons.get(state.name)) is None:
-                button = I3WorkspaceButton(state.name, self)
+                if self._spare_buttons:
+                    button = self._spare_buttons.pop()
+                else:
+                    button = I3WorkspaceButton(self)
+
                 self._buttons[state.name] = button
                 self.box.insert_child_after(button, prev_button)
             elif button.get_prev_sibling() is not prev_button:

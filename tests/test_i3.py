@@ -9,7 +9,7 @@ pytest.importorskip("i3ipc")
 
 from i3ipc._private import MessageType  # noqa: E402
 
-from mehbar._widgets._i3 import I3Connection  # noqa: E402
+from mehbar._widgets._i3 import I3Connection, _WaitAllSocket  # noqa: E402
 
 MAGIC = b"i3-ipc"
 
@@ -102,5 +102,91 @@ def test_timeout_breaks_the_connection(monkeypatch):
         # a late reply would be taken for the reply to the next request
         with pytest.raises(ConnectionError, match="broken"):
             await conn._message(MessageType.GET_TREE)
+
+    asyncio.run(_test())
+
+
+# "München" in Latin-1, as X11 windows may have it
+INVALID = b'{"change": "title", "container": {"name": "M\xfcnchen"}}'
+
+
+def test_reply_with_invalid_utf8_is_read():
+    async def _test():
+        conn, server = await _client_and_server()
+        loop = asyncio.get_running_loop()
+
+        async def _serve():
+            msg_type = await _read_request(loop, server)
+            await loop.sock_sendall(server, _header(len(INVALID), msg_type) + INVALID)
+
+        serving = asyncio.ensure_future(_serve())
+        reply = json.loads(await conn._message(MessageType.GET_TREE))
+        await serving
+
+        assert reply["container"]["name"] == "M\ufffdnchen"
+
+    asyncio.run(_test())
+
+
+def test_event_with_invalid_utf8_is_read():
+    client, server = socket.socketpair()
+
+    async def _test():
+        conn = I3Connection()
+        conn._sub_socket = _WaitAllSocket(client)
+        names = []
+
+        async def _handler(_conn, event):
+            names.append(event.change)
+
+        conn._pubsub.subscribe("mode", _handler)
+
+        # the length in the header is of the original text
+        event = b'{"change": "M\xfcnchen"}'
+        server.sendall(_header(len(event), 0x80000002) + event)
+        conn._read_message()
+        await asyncio.sleep(0.01)
+        return names
+
+    with client, server:
+        assert asyncio.run(_test()) == ["M\ufffdnchen"]
+
+
+def test_closing_during_a_request_frees_the_descriptor():
+    """The event loop must not take the next socket for the closed one."""
+
+    async def _test():
+        conn, server = await _client_and_server()
+        loop = asyncio.get_running_loop()
+        fileno = conn._cmd_socket.fileno()
+
+        request = asyncio.ensure_future(conn._message(MessageType.GET_TREE))
+        await _read_request(loop, server)
+        conn.close()
+
+        # e.g. the next connection
+        client, server2 = socket.socketpair()
+        assert fileno in (client.fileno(), server2.fileno())
+
+        if client.fileno() != fileno:
+            client, server2 = server2, client
+
+        client.setblocking(False)
+
+        async with asyncio.timeout(1):
+            # does not wait for a reply any more
+            with pytest.raises(ConnectionError):
+                await request
+
+            received = asyncio.ensure_future(loop.sock_recv(client, 10))
+            await asyncio.sleep(0.01)
+            server2.send(b"event")
+            assert await received == b"event"
+
+        # nothing is left to do
+        conn.close()
+
+        for sock in (client, server, server2):
+            sock.close()
 
     asyncio.run(_test())
