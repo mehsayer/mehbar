@@ -192,3 +192,61 @@ def test_backend_detection(monkeypatch):
 def test_bluetooth_volume_percent(uuid, volume, percent):
     assert BluezBackend.volume_percent({"UUID": uuid, "Volume": volume}) == percent
     assert BluezBackend.volume_percent({"UUID": uuid}) is None
+
+
+STATION = "/net/connman/iwd/0/3"
+NETWORK = f"{STATION}/abc_psk"
+
+
+@pytest.fixture
+def iwd(monkeypatch):
+    """An iwd backend with a fake station. Diagnostics are an interface of
+    connected stations only."""
+    station = {
+        _wifi.IWDBackend.DEVICE_IFACE: {"Name": "wlan0", "Powered": True},
+        _wifi.IWDBackend.STATION_IFACE: {"ConnectedNetwork": NETWORK},
+    }
+    backend = _wifi.IWDBackend(bus=object())
+    backend.diagnostics = {"RSSI": -50}
+
+    def _call(self, obj, iface, method, args=None, reply_type=None):
+        if method == "GetManagedObjects":
+            return ({STATION: station, NETWORK: {self.NETWORK_IFACE: {}}},)
+        if method == "GetOrderedNetworks":
+            return ([(NETWORK, -7000)],)
+        assert method == "GetDiagnostics"
+        if isinstance(self.diagnostics, Exception):
+            raise self.diagnostics
+        return (self.diagnostics,)
+
+    def _set_connected(state):
+        if state:
+            station[backend.STATION_DIAG_IFACE] = {}
+        else:
+            station.pop(backend.STATION_DIAG_IFACE, None)
+
+    monkeypatch.setattr(_wifi.IWDBackend, "call", _call)
+    _set_connected(True)
+    backend.set_connected = _set_connected
+    return backend
+
+
+def _iwd_rssi(backend):
+    return backend.get_info("wlan0", NetOptions.SIGNAL).rssi
+
+
+def test_iwd_signal_while_connecting(iwd):
+    iwd.set_connected(False)
+    assert _iwd_rssi(iwd) == -70  # of the last scan
+
+    iwd.set_connected(True)
+    assert _iwd_rssi(iwd) == -50
+
+
+def test_iwd_signal_recovers_from_an_error(iwd):
+    diagnostics = iwd.diagnostics
+    iwd.diagnostics = GLib.Error("disconnected meanwhile")
+    assert _iwd_rssi(iwd) == -70
+
+    iwd.diagnostics = diagnostics
+    assert _iwd_rssi(iwd) == -50

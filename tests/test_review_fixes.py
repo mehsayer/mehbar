@@ -38,6 +38,33 @@ def test_hung_disk_read_blocks_one_thread_only(make_res_mgr, monkeypatch):
 
 
 @pytest.mark.display
+def test_disk_read_that_did_not_start_does_not_block_later_ones(
+    make_res_mgr, monkeypatch
+):
+    from mehbar._widgets import disk
+
+    monkeypatch.setattr(disk, "disk_usage", lambda path: path)
+    monkeypatch.setattr(disk.WidgetDiskUsage, "TIMEOUT", 0.05)
+    widget = disk.WidgetDiskUsage(
+        "d", make_res_mgr('[start.d]\ntype = "disk_usage"\ninterval = 30')
+    )
+
+    async def _poll():
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        limiter.total_tokens = 1
+
+        # no thread is free before the time runs out
+        await limiter.acquire_on_behalf_of("another widget")
+        with pytest.raises(TimeoutError):
+            await widget._disk_usage()
+        limiter.release_on_behalf_of("another widget")
+
+        assert await widget._disk_usage() == "/"
+
+    anyio.run(_poll)
+
+
+@pytest.mark.display
 def test_exec_tail_lets_the_command_finish(make_res_mgr, caplog):
     from mehbar._widgets.exec import WidgetExecTail
 

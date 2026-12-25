@@ -23,6 +23,8 @@ class WidgetDiskUsage(WidgetBase):
         self._reading = False
 
     def _read(self):
+        # set here, the thread does not start if the time runs out before
+        self._reading = True
         try:
             return disk_usage(self.path)
         finally:
@@ -31,8 +33,6 @@ class WidgetDiskUsage(WidgetBase):
     async def _disk_usage(self):
         # no more threads while the previous read is stuck
         if not self._reading:
-            self._reading = True
-
             with anyio.move_on_after(self.TIMEOUT):
                 return await anyio.to_thread.run_sync(
                     self._read, abandon_on_cancel=True

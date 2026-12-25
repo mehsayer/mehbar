@@ -3,11 +3,22 @@ import pytest
 from mehbar.resource_manager import ResourceManager
 
 
+class _FiniteDict(dict):
+    """Fails instead of looping forever."""
+
+    reads = 0
+
+    def __iter__(self):
+        self.reads += 1
+        assert self.reads < 1000, "relax_interval() does not end"
+        return super().__iter__()
+
+
 @pytest.fixture
 def res_mgr():
     # relax_interval() needs no display
     res_mgr = ResourceManager.__new__(ResourceManager)
-    res_mgr._intervals = {}
+    res_mgr._intervals = _FiniteDict()
     return res_mgr
 
 
@@ -69,3 +80,19 @@ def test_relaxing_spreads_wakeups(res_mgr):
     # all wake up at 0 s, the first time; then no more than 3 at once
     del slots[0]
     assert max(slots.values()) <= 3
+
+
+def test_fractional_intervals_are_spread(res_mgr):
+    """0.9 + 0.5 - 0.9 is less than 0.5."""
+    assert [res_mgr.relax_interval(0.9)[0] for _ in range(2)] == [0.9, 1.4]
+
+
+@pytest.mark.parametrize("first", [i / 10 for i in range(1, 100)])
+def test_relaxing_ends_for_any_interval(first):
+    for second in [first, *(i / 10 for i in range(1, 100, 7))]:
+        res_mgr = ResourceManager.__new__(ResourceManager)
+        res_mgr._intervals = _FiniteDict()
+
+        for interval in (first, second, second, first):
+            relaxed, _ = res_mgr.relax_interval(interval)
+            assert interval <= relaxed <= interval + min(interval, 2.5)

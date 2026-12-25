@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
+import faulthandler
 import logging
 import os
 import signal
@@ -53,6 +55,7 @@ from . import _widgets
 from .exceptions import BarConfigError
 from .resource_manager import ResourceManager
 from .tools import describe_exception
+from .watchdog import FrameWatchdog, LoopWatchdog, SurfaceCommitter
 from .widget import BarWidget
 
 
@@ -101,6 +104,7 @@ class MehBarGUI(Gtk.ApplicationWindow):
         self._cancel_scope: anyio.CancelScope | None = None
         # checked by the worker, in case it is stopped before it has started
         self._stop_requested = threading.Event()
+        self._watchdogs: list[FrameWatchdog | LoopWatchdog] = []
 
         bar_cfg = self.res_mgr.bar_cfg
 
@@ -353,10 +357,15 @@ class MehBarGUI(Gtk.ApplicationWindow):
     def _worker_main(self):
         try:
             anyio.run(self._run_widgets, backend="asyncio")
-        except Exception as ex:
+        except BaseException as ex:  # e.g. SystemExit
             logging.critical("widget event loop failed: %s", describe_exception(ex))
-            # a bar that silently stopped updating is worse than no bar
-            GLib.idle_add(self._quit_on_failure)
+        else:
+            if self._stop_requested.is_set():
+                return
+            logging.critical("widget event loop ended unexpectedly")
+
+        # a bar that silently stopped updating is worse than no bar
+        GLib.idle_add(self._quit_on_failure)
 
     def _quit_on_failure(self) -> bool:
         if (app := self.get_application()) is not None:
@@ -387,8 +396,39 @@ class MehBarGUI(Gtk.ApplicationWindow):
         with anyio.CancelScope() as widget.cancel_scope:
             try:
                 await widget.run_wrapper()
+            except asyncio.CancelledError as ex:
+                if (
+                    widget.cancel_scope.cancel_called
+                    or self._cancel_scope.cancel_called
+                ):
+                    raise
+                # e.g. a library cancelled a task the widget was waiting for:
+                # AnyIO would silently stop all widgets
+                error = RuntimeError("cancelled from outside of the widget")
+                error.__cause__ = ex
+                GLib.idle_add(widget.fail, error)
             except Exception as ex:
                 GLib.idle_add(widget.fail, ex)
+
+    # Watchdogs, GTK main thread
+
+    def start_watchdogs(self):
+        self._watchdogs.append(LoopWatchdog(self.res_mgr.loop, self._worker))
+
+        try:
+            commit = SurfaceCommitter().commit
+        except (OSError, AttributeError) as ex:
+            logging.warning("a bar that is not drawn will not be noticed: %s", ex)
+        else:
+            self._watchdogs.append(FrameWatchdog(self, commit, self._quit_on_failure))
+
+        for watchdog in self._watchdogs:
+            watchdog.start()
+
+    def stop_watchdogs(self):
+        for watchdog in self._watchdogs:
+            watchdog.stop()
+        self._watchdogs.clear()
 
 
 class MehBar(Gtk.Application):
@@ -432,9 +472,11 @@ class MehBar(Gtk.Application):
 
         self.win.present()
         self.win.start_widgets()
+        self.win.start_watchdogs()
 
     def do_shutdown(self):
         if self.win is not None:
+            self.win.stop_watchdogs()
             self.widgets_stopped = self.win.stop_widgets()
         Gtk.Application.do_shutdown(self)
 
@@ -445,6 +487,10 @@ def entrypoint(**kwargs) -> int:
         flags=Gio.ApplicationFlags.DEFAULT_FLAGS,
         **kwargs,
     )
+
+    # `kill -USR1` logs what all threads are doing, even if they are blocked
+    if sys.stderr is not None:
+        faulthandler.register(signal.SIGUSR1)
 
     def _quit():
         app.quit()

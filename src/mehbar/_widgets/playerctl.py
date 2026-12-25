@@ -6,16 +6,41 @@ import gi
 
 gi.require_version("Playerctl", "2.0")
 
-from gi.repository import GLib, Gtk, Playerctl  # type: ignore
+from gi.repository import Gio, GLib, Gtk, Playerctl  # type: ignore
 
 from mehbar.exceptions import BarConfigError
 from mehbar.resource_manager import ResourceManager
 from mehbar.widget import BarWidget, HorizontalScroller, WidgetBase, WidgetContent
 
+from ._dbus_facade import DBusFacade, DBusUnavailable
+
 
 def format_time(seconds: int) -> str:
     t_min, t_sec = divmod(max(seconds, 0), 60)
     return f"{t_min}:{t_sec:02d}"
+
+
+class PlayerDBus(DBusFacade):
+    """Direct access to a player."""
+
+    OBJ_PATH = "/org/mpris/MediaPlayer2"
+    PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
+
+    def __init__(self, player: Playerctl.Player):
+        super().__init__(svc=f"org.mpris.MediaPlayer2.{player.props.player_instance}")
+
+        if player.props.source != Playerctl.Source.DBUS_SYSTEM:
+            self.BUS_TYPE = Gio.BusType.SESSION
+
+    def get_metadata(self) -> dict[str, Any]:
+        """Use this instead of the `metadata` property of the player: reading
+        it aborts the process if the player has no metadata or is gone."""
+        try:
+            metadata = self.get_prop(self.OBJ_PATH, self.PLAYER_IFACE, "Metadata")
+        except (DBusUnavailable, GLib.Error) as ex:
+            logging.debug("no metadata of player %s: %s", self.svc, ex)
+            return {}
+        return metadata if isinstance(metadata, dict) else {}
 
 
 class PlayerctlButton(WidgetBase):
@@ -303,7 +328,7 @@ class WidgetPlayerCtl(BarWidget):
 
         props = player.props
 
-        self._on_metadata(player, props.metadata)
+        self._show_metadata(PlayerDBus(player).get_metadata())
         self._on_volume(player, props.volume)
         self._on_shuffle(player, props.shuffle)
         self._on_status(player, props.playback_status)
@@ -337,11 +362,10 @@ class WidgetPlayerCtl(BarWidget):
     # Player signals
 
     def _on_metadata(self, player: Playerctl.Player, metadata: GLib.Variant | None):
-        if player is not self.player:
-            return
+        if player is self.player:
+            self._show_metadata(metadata.unpack() if metadata is not None else {})
 
-        meta = metadata.unpack() if metadata is not None else {}
-
+    def _show_metadata(self, meta: dict[str, Any]):
         artists = meta.get("xesam:artist")
         artist = artists[0] if artists else "Unknown Artist"
         album = meta.get("xesam:album") or "Unknown Album"

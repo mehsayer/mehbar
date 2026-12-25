@@ -49,6 +49,11 @@ stop the running bar to apply new options. For sway, add to its configuration:
 
     exec mehbar
 
+If the graphics driver fails to show a frame, the bar notices and draws itself
+again after about a minute; it exits if the driver keeps failing. This is logged,
+as is anything that blocks widgets for longer than 30 seconds. Sending `SIGUSR1`
+to the bar logs what all of its threads are doing.
+
 ## Configuration
 
 The configuration directory contains `config.toml` and, optionally,

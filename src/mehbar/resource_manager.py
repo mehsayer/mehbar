@@ -474,9 +474,11 @@ class ResourceManager:
         limit = interval + min(interval, self.INTERVAL_MAX_DEVIATION)
         relaxed = interval
 
-        while close := [
-            i for i in self._intervals if abs(relaxed - i) < self.INTERVAL_OFFSET
-        ]:
+        # intervals moved apart by the offset may be slightly closer, due to
+        # rounding
+        offset = self.INTERVAL_OFFSET - 1e-6
+
+        while close := [i for i in self._intervals if abs(relaxed - i) < offset]:
             relaxed = max(close) + self.INTERVAL_OFFSET
 
             if relaxed > limit:

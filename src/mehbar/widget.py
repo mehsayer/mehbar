@@ -483,7 +483,9 @@ class BarWidget(Gtk.Box):
                 self.MIN_ALIGNED_STEP, min(self._period / 4, self.MAX_ALIGNED_STEP)
             )
 
-            while (remaining := target - time.time()) > 0:
+            # no longer than a period: if the clock is set back, the boundary is
+            # that much further away
+            while 0 < (remaining := target - time.time()) <= self._period + 1:
                 await anyio.sleep(min(remaining, step))
         else:
             now = anyio.current_time()

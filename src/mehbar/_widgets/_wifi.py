@@ -1,3 +1,4 @@
+import logging
 from dataclasses import dataclass, field
 
 from gi.repository import GLib  # type: ignore
@@ -183,13 +184,12 @@ class IWDBackend(DBusFacade, WifiInfoQuery):
     STATION_DIAG_IFACE = "net.connman.iwd.StationDiagnostic"
     NETWORK_IFACE = "net.connman.iwd.Network"
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._has_diagnostics = True
-
-    def _get_rssi(self, stn_path: str, conn_netw: str) -> int | None:
-        # diagnostics provide the current signal level of the connected BSS
-        if self._has_diagnostics:
+    def _get_rssi(
+        self, stn_path: str, conn_netw: str, has_diagnostics: bool
+    ) -> int | None:
+        # diagnostics provide the current signal level of the connected BSS,
+        # networks have the level of the last scan
+        if has_diagnostics:
             try:
                 (diag,) = self.call(
                     stn_path, self.STATION_DIAG_IFACE, "GetDiagnostics", None, "(a{sv})"
@@ -198,9 +198,9 @@ class IWDBackend(DBusFacade, WifiInfoQuery):
                     return rssi
             except DBusUnavailable:
                 raise
-            except GLib.Error:
-                # e.g. iwd is built without the diagnostics interface
-                self._has_diagnostics = False
+            except GLib.Error as ex:
+                # e.g. disconnected meanwhile
+                logging.debug("no iwd diagnostics: %s", ex.message)
 
         (networks,) = self.call(
             stn_path, self.STATION_IFACE, "GetOrderedNetworks", None, "(a(on))"
@@ -237,7 +237,9 @@ class IWDBackend(DBusFacade, WifiInfoQuery):
 
             if conn_netw := stn_props.get("ConnectedNetwork"):
                 if NetOptions.SIGNAL & options:
-                    info.rssi = self._get_rssi(stn_path, conn_netw)
+                    # only present while connected
+                    has_diagnostics = self.STATION_DIAG_IFACE in interfaces
+                    info.rssi = self._get_rssi(stn_path, conn_netw, has_diagnostics)
 
                 netw_props = objects.get(conn_netw, {}).get(self.NETWORK_IFACE, {})
 
