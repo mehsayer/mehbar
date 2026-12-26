@@ -26,7 +26,12 @@ class WidgetI3Mode(I3WidgetMixin, RewriteMixin, WidgetBase):
         def _callback_mode(event: ModeEvent):
             self._show_mode(event.change)
 
+        def _callback_reload(_event):
+            # leaves the mode, without a mode event
+            self._show_mode(self.DEFAULT_MODE)
+
         self.i3_on(conn, Event.MODE, _callback_mode)
+        self.i3_on(conn, Event.WORKSPACE_RELOAD, _callback_reload)
 
         # i3ipc.aio cannot query the current binding state
         self._show_mode(self.DEFAULT_MODE)

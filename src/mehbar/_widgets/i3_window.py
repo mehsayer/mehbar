@@ -19,7 +19,11 @@ class WidgetI3Window(I3WidgetMixin, RewriteMixin, WidgetBase):
 
         self.always_show = self.cfg.get("always_show", True)
 
+        # of the latest update or request, event loop thread only
+        self._seq = 0
+
     def _show_window(self, con):
+        self._seq += 1
         title = None
 
         if con is not None and con.type in self.WINDOW_TYPES:
@@ -30,7 +34,13 @@ class WidgetI3Window(I3WidgetMixin, RewriteMixin, WidgetBase):
 
     async def i3_start(self, conn: I3Connection):
         async def _show_focused():
-            self._show_window((await conn.get_tree()).find_focused())
+            self._seq += 1
+            seq = self._seq
+            focused = (await conn.get_tree()).find_focused()
+
+            # an event that arrived meanwhile is newer
+            if seq == self._seq:
+                self._show_window(focused)
 
         async def _callback_window(event: WindowEvent):
             match event.change:

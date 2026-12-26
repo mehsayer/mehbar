@@ -1,5 +1,6 @@
 # ruff: noqa: E402
 import logging
+import math
 from collections.abc import Callable
 from functools import partial
 from typing import Any
@@ -18,6 +19,23 @@ from mehbar.widget import BarWidget, HorizontalScroller, WidgetBase, WidgetConte
 def format_time(seconds: int) -> str:
     t_min, t_sec = divmod(max(seconds, 0), 60)
     return f"{t_min}:{t_sec:02d}"
+
+
+def meta_text(value: Any) -> str | None:
+    """A text of the metadata, or the first one of a list. Players may send
+    values of any type."""
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else None
+    return value if isinstance(value, str) and value else None
+
+
+def meta_seconds(value: Any) -> int:
+    """A time of the metadata, in microseconds, some players send a string.
+    0 if it is not known."""
+    try:
+        return int(float(value) / 10**6)
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 class PlayerDBus:
@@ -199,7 +217,7 @@ class WidgetPlayerCtl(BarWidget):
         self.player_names = set(player_names)
 
         self.always_show = self.cfg.get("always_show", True)
-        tick_ms = min(max(self.cfg.get("tick_ms", 500), 10), 2000)
+        self.tick_ms = min(max(self.cfg.get("tick_ms", 500), 10), 2000)
         self.seek_offset = self.cfg.get("seek_offset", self.DEFAULT_SEEK_OFFSET)
 
         modules = self.cfg.get("modules") or self.DEFAULT_MODULES
@@ -210,6 +228,8 @@ class WidgetPlayerCtl(BarWidget):
         self.player: Playerctl.Player | None = None
         # whether the player is stopped, nothing of it is shown then
         self._stopped = True
+        # GLib source of ticks, only while playing
+        self._tick_source: int | None = None
         self.t_total = 0
         self._t_last = -1
         self.ticker = False
@@ -241,7 +261,8 @@ class WidgetPlayerCtl(BarWidget):
         for player_name in self.manager.props.player_names:
             self._on_name_appeared(self.manager, player_name)
 
-        GLib.timeout_add(tick_ms, self.guard(self._tick))
+    def teardown(self):
+        self._set_ticking(False)
 
     def _button(
         self,
@@ -481,14 +502,13 @@ class WidgetPlayerCtl(BarWidget):
         if isinstance(metadata, GLib.Variant):
             metadata = metadata.unpack()
 
-        meta = metadata or {}
+        meta = metadata if isinstance(metadata, dict) else {}
 
-        artists = meta.get("xesam:artist")
-        artist = artists[0] if artists else "Unknown Artist"
-        album = meta.get("xesam:album") or "Unknown Album"
-        title = meta.get("xesam:title") or "Unknown Title"
+        artist = meta_text(meta.get("xesam:artist")) or "Unknown Artist"
+        album = meta_text(meta.get("xesam:album")) or "Unknown Album"
+        title = meta_text(meta.get("xesam:title")) or "Unknown Title"
 
-        self.t_total = int(meta.get("mpris:length", 0) / 10**6)
+        self.t_total = meta_seconds(meta.get("mpris:length"))
         self._t_last = -1
 
         if self.btn_title is not None:
@@ -500,7 +520,11 @@ class WidgetPlayerCtl(BarWidget):
         self._show_time()
 
     def _on_volume(self, player: Playerctl.Player, volume: float):
-        if player is self.player and self.btn_volume is not None:
+        if (
+            player is self.player
+            and self.btn_volume is not None
+            and math.isfinite(volume)
+        ):
             self.btn_volume.show_fields(percent=round(volume * 100))
 
     def _on_shuffle(self, player: Playerctl.Player, shuffle_status: bool):
@@ -530,6 +554,7 @@ class WidgetPlayerCtl(BarWidget):
             return
 
         self._t_last = -1
+        self._set_ticking(status == Playerctl.PlaybackStatus.PLAYING)
 
         if status == Playerctl.PlaybackStatus.PLAYING:
             self.set_visible(True)
@@ -592,12 +617,14 @@ class WidgetPlayerCtl(BarWidget):
 
         self.h_adj.set_value(value + self.ticker_direction * self.TICKER_STEP)
 
-    def _tick(self) -> bool:
-        if (
-            self.player is not None
-            and self.player.props.playback_status == Playerctl.PlaybackStatus.PLAYING
-        ):
-            self._show_time()
-            self._scroll_ticker()
+    def _set_ticking(self, state: bool):
+        if state and self._tick_source is None:
+            self._tick_source = GLib.timeout_add(self.tick_ms, self.guard(self._tick))
+        elif not state and self._tick_source is not None:
+            GLib.source_remove(self._tick_source)
+            self._tick_source = None
 
+    def _tick(self) -> bool:
+        self._show_time()
+        self._scroll_ticker()
         return GLib.SOURCE_CONTINUE

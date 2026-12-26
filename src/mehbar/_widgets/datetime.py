@@ -1,3 +1,4 @@
+import time
 from datetime import datetime
 
 from gi.repository import Gtk  # type: ignore
@@ -33,5 +34,7 @@ class WidgetDateTime(WidgetBase):
 
     async def run(self):
         while await self.sleep_interval():
+            # notices a changed time zone, `datetime.now()` alone does not
+            time.tzset()
             now = datetime.now()
             self.set_new_content_i(now.hour, datetime=now)

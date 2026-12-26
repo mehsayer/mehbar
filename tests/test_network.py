@@ -1,3 +1,5 @@
+import copy
+
 import pytest
 from gi.repository import Gio, GLib
 
@@ -204,14 +206,23 @@ def iwd(monkeypatch):
     connected stations only."""
     station = {
         _wifi.IWDBackend.DEVICE_IFACE: {"Name": "wlan0", "Powered": True},
-        _wifi.IWDBackend.STATION_IFACE: {"ConnectedNetwork": NETWORK},
     }
     backend = _wifi.IWDBackend(bus=object())
     backend.diagnostics = {"RSSI": -50}
+    backend.calls = []
 
     def _call(self, obj, iface, method, args=None, reply_type=None):
+        self.calls.append(method)
         if method == "GetManagedObjects":
-            return ({STATION: station, NETWORK: {self.NETWORK_IFACE: {}}},)
+            networks = {
+                f"{STATION}/{name}_psk": {self.NETWORK_IFACE: {"Name": name}}
+                for name in ("abc", "def")
+            }
+            return (copy.deepcopy({STATION: station, **networks}),)
+        if method == "GetAll":
+            if (props := station.get(args.unpack()[0])) is None:
+                raise DBusUnavailable("no such interface")
+            return (dict(props),)
         if method == "GetOrderedNetworks":
             return ([(NETWORK, -7000)],)
         assert method == "GetDiagnostics"
@@ -219,15 +230,24 @@ def iwd(monkeypatch):
             raise self.diagnostics
         return (self.diagnostics,)
 
-    def _set_connected(state):
+    def _set_connected(state, network=NETWORK):
+        station[backend.STATION_IFACE] = {
+            "State": "connected" if state else "connecting",
+            "ConnectedNetwork": network,
+        }
         if state:
             station[backend.STATION_DIAG_IFACE] = {}
         else:
             station.pop(backend.STATION_DIAG_IFACE, None)
 
+    def _power_off():
+        station[backend.DEVICE_IFACE]["Powered"] = False
+        del station[backend.STATION_IFACE], station[backend.STATION_DIAG_IFACE]
+
     monkeypatch.setattr(_wifi.IWDBackend, "call", _call)
     _set_connected(True)
     backend.set_connected = _set_connected
+    backend.power_off = _power_off
     return backend
 
 
@@ -250,6 +270,26 @@ def test_iwd_signal_recovers_from_an_error(iwd):
 
     iwd.diagnostics = diagnostics
     assert _iwd_rssi(iwd) == -50
+
+
+def test_iwd_objects_are_requested_after_changes_only(iwd):
+    def _query():
+        iwd.calls.clear()
+        info = iwd.get_info("wlan0", NetOptions.SIGNAL | NetOptions.SSID)
+        return info.ssid, info.rssi, "GetManagedObjects" in iwd.calls
+
+    assert _query() == ("abc", -50, True)
+    iwd.diagnostics = {"RSSI": -60}
+    assert _query() == ("abc", -60, False)
+
+    # roamed to another network
+    iwd.set_connected(True, f"{STATION}/def_psk")
+    assert _query() == ("def", -60, True)
+    assert _query() == ("def", -60, False)
+
+    iwd.power_off()
+    assert _query() == (None, None, True)
+    assert _query() == (None, None, True)
 
 
 @pytest.mark.parametrize(

@@ -4,7 +4,14 @@ from functools import partial
 
 import anyio
 from anyio.abc import ObjectReceiveStream, ObjectSendStream
-from pulsectl import PulseDisconnected, PulseError, PulseIndexError, PulseVolumeInfo
+from pulsectl import (
+    PulseDisconnected,
+    PulseError,
+    PulseIndexError,
+    PulseOperationFailed,
+    PulseOperationInvalid,
+    PulseVolumeInfo,
+)
 from pulsectl_asyncio import PulseAsync
 
 from mehbar.exceptions import BarConfigError
@@ -19,6 +26,16 @@ def change_volumes(values: list[float], delta: float, limit: float) -> list[floa
     if delta > 0:
         return [max(value, min(value + delta, limit)) for value in values]
     return [max(0.0, value + delta) for value in values]
+
+
+class Pulse(PulseAsync):
+    """Wakes up all pending operations when the connection is lost."""
+
+    def _pulse_state_cb(self, ctx, userdata):
+        # pulsectl-asyncio gives up at the first operation that is done
+        # already, which leaves the others waiting forever
+        self.waiting_futures -= {f for f in self.waiting_futures if f.done()}
+        super()._pulse_state_cb(ctx, userdata)
 
 
 class WidgetPulseVolume(WidgetBase):
@@ -170,15 +187,29 @@ class WidgetPulseVolume(WidgetBase):
             except PulseIndexError:
                 continue
 
-            if delta is None:
-                await self._op(pulse.mute, sink, not sink.mute)
-                continue
+            try:
+                await self._change(pulse, sink, delta)
+            except PulseOperationInvalid:
+                # disconnected
+                raise
+            except PulseOperationFailed:
+                # e.g. the sink was removed meanwhile
+                logging.warning(
+                    "widget '%s': the sound server rejected the change",
+                    self.widget_name,
+                )
 
-            values = sink.volume.values
-            targets = change_volumes(values, delta, self.max_volume / 100)
+    async def _change(self, pulse, sink, delta: float | None):
+        """Changes the volume by `delta`, or toggles mute if it is `None`."""
+        if delta is None:
+            await self._op(pulse.mute, sink, not sink.mute)
+            return
 
-            if any(abs(t - v) >= 0.005 for t, v in zip(targets, values, strict=True)):
-                await self._op(pulse.volume_set, sink, PulseVolumeInfo(targets))
+        values = sink.volume.values
+        targets = change_volumes(values, delta, self.max_volume / 100)
+
+        if any(abs(t - v) >= 0.005 for t, v in zip(targets, values, strict=True)):
+            await self._op(pulse.volume_set, sink, PulseVolumeInfo(targets))
 
     async def _session(self, rstream: ObjectReceiveStream[float | None]):
         """Shows the volume until disconnected from the sound server."""
@@ -188,7 +219,7 @@ class WidgetPulseVolume(WidgetBase):
 
         wake_send, wake_recv = anyio.create_memory_object_stream[None](1)
 
-        pulse = PulseAsync("mehbar-volume")
+        pulse = Pulse("mehbar-volume")
         pump = None
 
         try:

@@ -9,7 +9,7 @@ pytest.importorskip("i3ipc")
 
 from i3ipc._private import MessageType  # noqa: E402
 
-from mehbar._widgets._i3 import I3Connection, _WaitAllSocket  # noqa: E402
+from mehbar._widgets._i3 import I3Connection, _EventSocket  # noqa: E402
 
 MAGIC = b"i3-ipc"
 
@@ -128,12 +128,19 @@ def test_reply_with_invalid_utf8_is_read():
     asyncio.run(_test())
 
 
+def _event_connection(client) -> I3Connection:
+    conn = I3Connection()
+    conn._loop = asyncio.get_running_loop()
+    conn._sub_socket = _EventSocket(client)
+    conn._sub_fd = client.fileno()
+    return conn
+
+
 def test_event_with_invalid_utf8_is_read():
     client, server = socket.socketpair()
 
     async def _test():
-        conn = I3Connection()
-        conn._sub_socket = _WaitAllSocket(client)
+        conn = _event_connection(client)
         names = []
 
         async def _handler(_conn, event):
@@ -144,12 +151,73 @@ def test_event_with_invalid_utf8_is_read():
         # the length in the header is of the original text
         event = b'{"change": "M\xfcnchen"}'
         server.sendall(_header(len(event), 0x80000002) + event)
-        conn._read_message()
+        conn._message_reader()
         await asyncio.sleep(0.01)
         return names
 
     with client, server:
         assert asyncio.run(_test()) == ["M\ufffdnchen"]
+
+
+def _mode_event(name: str) -> bytes:
+    event = json.dumps({"change": name}).encode()
+    return _header(len(event), 0x80000002) + event
+
+
+def test_incomplete_event_does_not_block():
+    client, server = socket.socketpair()
+
+    async def _test():
+        conn = _event_connection(client)
+        names = []
+
+        async def _handler(_conn, event):
+            names.append(event.change)
+
+        conn._pubsub.subscribe("mode", _handler)
+        first, second = _mode_event("x" * 100_000), _mode_event("second")
+        data = first + second
+
+        # cut in the header, in the body, and in the header of the next one
+        starts = [0, 5, 20, 70_000, len(first) + 3, len(data)]
+
+        for start, end in zip(starts, starts[1:], strict=False):
+            await asyncio.get_running_loop().sock_sendall(server, data[start:end])
+            # it would wait for the rest forever
+            conn._message_reader()
+            conn._message_reader()
+
+        await asyncio.sleep(0.01)
+        return names
+
+    # a blocked reader fails the test instead of blocking it
+    client.settimeout(1)
+    server.setblocking(False)
+
+    with client, server:
+        assert asyncio.run(_test()) == ["x" * 100_000, "second"]
+
+
+@pytest.mark.parametrize(
+    ("data", "error"), [(b"", EOFError), (b"HTTP/1.1 400 Bad", ConnectionError)]
+)
+def test_broken_event_socket_ends_the_connection(data, error):
+    client, server = socket.socketpair()
+
+    async def _test():
+        conn = _event_connection(client)
+        main = asyncio.ensure_future(conn.main())
+        await asyncio.sleep(0)
+
+        server.sendall(data)
+        server.close()
+        conn._message_reader()
+
+        with pytest.raises(error):
+            await main
+
+    with client:
+        asyncio.run(_test())
 
 
 def test_closing_during_a_request_frees_the_descriptor():

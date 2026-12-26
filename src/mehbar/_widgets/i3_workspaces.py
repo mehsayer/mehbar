@@ -129,7 +129,9 @@ class WidgetI3Workspaces(I3WidgetMixin, RewriteMixin, BarWidget):
 
         # event loop thread only
         self._i3_conn = None
+        # the previously focused workspace
         self._prev_focus: str | None = None
+        self._prev_focus_id: int | None = None
         self._refresh_seq = 0
         self._too_many_logged = False
 
@@ -206,6 +208,11 @@ class WidgetI3Workspaces(I3WidgetMixin, RewriteMixin, BarWidget):
         async def _callback_workspace(event: WorkspaceEvent):
             if event.change == "focus" and event.old is not None:
                 self._prev_focus = event.old.name
+                self._prev_focus_id = event.old.id
+            elif event.change == "rename" and event.current is not None:
+                # the event does not have the old name
+                if event.current.id == self._prev_focus_id:
+                    self._prev_focus = event.current.name
             await self._refresh()
 
         self.i3_on(conn, Event.WORKSPACE, _callback_workspace)

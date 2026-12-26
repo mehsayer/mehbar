@@ -1,28 +1,167 @@
-from collections import namedtuple
-
+import anyio
 import pytest
 
-from mehbar._widgets._sensors import check_fields, sensor_values
+from mehbar._widgets import _sensors
+from mehbar._widgets._sensors import check_fields, find_sensors
 from mehbar._widgets.battery import read_batteries
 from mehbar.exceptions import BarConfigError
 
-Reading = namedtuple("Reading", "label current")
+
+@pytest.fixture
+def chips(tmp_path, monkeypatch):
+    """Returns a function adding a hwmon device, `sensors` are its labels and
+    values."""
+    monkeypatch.setattr(_sensors, "PATH_SYS", tmp_path)
+
+    def _add(num, name, kind="temp", **sensors):
+        path = tmp_path / "class" / "hwmon" / f"hwmon{num}"
+        path.mkdir(parents=True)
+        (path / "name").write_text(f"{name}\n")
+        for idx, (label, value) in enumerate(sensors.items(), start=1):
+            if label != "none":
+                (path / f"{kind}{idx}_label").write_text(f"{label}\n")
+            (path / f"{kind}{idx}_input").write_text(f"{value}\n")
+            (path / f"{kind}{idx}_max").write_text("90000\n")
+        return path
+
+    return _add
 
 
-def test_sensor_values_keeps_sensors_of_same_named_chips():
-    readings = {
-        # psutil merges chips of the same name, e.g. two NVMe drives
-        "nvme": [Reading("Composite", 41.8), Reading("Composite", 36.2)],
-        "k10temp": [Reading("Tctl", 30.4)],
-        "acpitz": [Reading("", 27.0)],
+def _values(kind="temp"):
+    return dict(_sensors.SensorReadings(find_sensors(kind), _sensors.read_int))
+
+
+def test_sensors_of_same_named_chips_are_kept(chips):
+    # e.g. two NVMe drives
+    chips(2, "nvme", Composite=2)
+    chips(1, "nvme", Composite=1)
+    chips(3, "k10temp", Tctl=3)
+    chips(0, "acpitz", none=4)
+    chips(4, "nct6775", "fan", none=1200, CPU=900)
+
+    assert _values() == {
+        "nvme/Composite": 1,
+        "nvme/Composite#2": 2,
+        "k10temp/Tctl": 3,
+        "acpitz": 4,
     }
+    assert _values("fan") == {"nct6775": 1200, "nct6775/CPU": 900}
 
-    assert sensor_values(readings) == {
-        "nvme/Composite": 42,
-        "nvme/Composite#2": 36,
-        "k10temp/Tctl": 30,
-        "acpitz": 27,
-    }
+
+def test_sensors_are_numbered_like_by_psutil(chips):
+    path = chips(0, "chip")
+    for num in (1, 2, 10):
+        (path / f"temp{num}_input").write_text(f"{num}\n")
+
+    assert _values() == {"chip": 1, "chip#2": 10, "chip#3": 2}
+
+
+def test_thermal_zones_are_used_without_hwmon_sensors(chips, tmp_path):
+    zone = tmp_path / "class" / "thermal" / "thermal_zone0"
+    zone.mkdir(parents=True)
+    (zone / "type").write_text("cpu-thermal\n")
+    (zone / "temp").write_text("41000\n")
+
+    assert _values() == {"cpu-thermal": 41000}
+    assert _values("fan") == {}
+
+    chips(0, "k10temp", Tctl=3)
+    assert _values() == {"k10temp/Tctl": 3}
+
+
+def test_unreadable_sensors_are_missing(chips):
+    path = chips(0, "iwlwifi", none=1, other=2)
+    # like a wireless adapter that is off
+    (path / "temp1_input").write_text("")
+    assert _values() == {"iwlwifi/other": 2}
+
+
+@pytest.fixture
+def make_temperature(make_res_mgr, monkeypatch):
+    """Returns a function making a widget, and a list of the files it reads."""
+    from mehbar._widgets.temperature import WidgetTemperature
+
+    reads = []
+    read_path = WidgetTemperature.read_path
+
+    def _read_path(self, path):
+        reads.append(path.parent.name)
+        return read_path(self, path)
+
+    monkeypatch.setattr(WidgetTemperature, "read_path", _read_path)
+
+    def _make(label):
+        res_mgr = make_res_mgr(
+            f'[end.t]\ntype = "temperature"\nlabel = "{label}"\ntooltip = ""'
+        )
+        return WidgetTemperature("t", res_mgr), reads
+
+    return _make
+
+
+@pytest.mark.display
+@pytest.mark.parametrize(
+    ("label", "expected", "files"),
+    [
+        ("{k10temp/Tctl}", (40, {"k10temp/Tctl": 40}), ["hwmon1"]),
+        # the CPU sensor is known
+        ("{temp}", (40, {"temp": 40}), ["hwmon1"]),
+        ("{temp} {acpitz}", (40, {"temp": 40, "acpitz": 27}), ["hwmon0", "hwmon1"]),
+        # the ramp follows the highest value of all
+        ("{ramp}", (60, {}), ["hwmon0", "hwmon1", "hwmon2"]),
+    ],
+)
+def test_only_needed_sensors_are_read(chips, make_temperature, label, expected, files):
+    chips(0, "acpitz", none=27000)
+    chips(1, "k10temp", Tctl=40000)
+    # sleeps, unless it is read
+    chips(2, "nvme", Composite=60000)
+
+    widget, reads = make_temperature(label)
+    # not even at the start
+    assert not reads
+    assert widget._read() == expected
+    assert sorted(reads) == files
+
+
+@pytest.mark.display
+def test_temperature_is_hidden_while_the_sensor_is_missing(
+    chips, make_temperature, tmp_path, caplog
+):
+    caplog.set_level("INFO")
+    chips(0, "acpitz", none=27000)
+    path = chips(1, "k10temp", Tctl=40000)
+    widget, _ = make_temperature("{k10temp/Tctl}")
+    states = []
+
+    # the driver is reloaded, the device gets another number
+    changes = [
+        lambda: path.rename(tmp_path / "gone"),
+        lambda: chips(5, "k10temp", Tctl=45000),
+    ]
+
+    async def _sleep_interval():
+        if states:
+            states[-1] = widget._available
+            if not changes:
+                return False
+            changes.pop(0)()
+        states.append(None)
+        return True
+
+    widget.sleep_interval = _sleep_interval
+    anyio.run(widget.run)
+
+    assert states == [True, False, True]
+    assert "widget 't' is not available" in caplog.text
+    assert "widget 't' is available" in caplog.text
+
+
+@pytest.mark.display
+def test_temperature_is_hidden_without_sensors(chips, make_temperature):
+    widget, _ = make_temperature("{temp}")
+    anyio.run(widget.run)
+    assert not widget._available
 
 
 def test_cpu_temperature_is_preferred():

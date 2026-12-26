@@ -577,6 +577,11 @@ class BarWidget(Gtk.Box):
         only."""
         if state != self._available:
             self._available = state
+            logging.info(
+                "widget '%s' is %s",
+                self.widget_name,
+                "available" if state else "not available, hiding it",
+            )
             self.set_visible_i(state)
 
     # Input

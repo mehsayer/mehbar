@@ -28,17 +28,45 @@ def _valid_utf8(payload: bytes) -> bytes:
     return payload.decode("utf-8", "replace").encode()
 
 
-class _WaitAllSocket:
-    """Makes `recv(n)` of a blocking socket return all `n` bytes, unless the
-    connection is closed. i3ipc reads each event with a single `recv()`,
-    which may return only a part of a large event. Makes sure that events
-    are valid UTF-8."""
+class _EventSocket:
+    """Buffers received events. i3ipc reads each event with two blocking
+    `recv()` calls, which may return only a part of a large event, or stall
+    the event loop until the rest arrives. Makes sure that events are valid
+    UTF-8."""
+
+    CHUNK_SIZE = 65536
 
     def __init__(self, sock: socket.socket):
+        sock.setblocking(False)
         self._sock = sock
+        self._buf = bytearray()
+
+    def fill(self) -> bool:
+        """Buffers what has arrived. Returns `False` if the connection is
+        closed."""
+        try:
+            data = self._sock.recv(self.CHUNK_SIZE)
+        except BlockingIOError:
+            return True
+
+        self._buf += data
+        return bool(data)
+
+    def has_event(self) -> bool:
+        """Whether a complete event is buffered."""
+        if len(self._buf) < _struct_header_size:
+            return False
+
+        magic, length, _ = _unpack_header(self._buf)
+
+        if magic != _MAGIC:
+            raise ConnectionError("unexpected data from i3/sway")
+
+        return len(self._buf) >= _struct_header_size + length
 
     def recv(self, size: int) -> bytes:
-        data = self._sock.recv(size, socket.MSG_WAITALL)
+        data = bytes(self._buf[:size])
+        del self._buf[:size]
         # headers have binary fields
         return data if data.startswith(_MAGIC) else _valid_utf8(data)
 
@@ -50,8 +78,9 @@ class I3Connection(Connection):
     """i3ipc.aio connection with fixed requests. i3ipc 2.2.1 sends requests
     on a blocking socket, which stalls the event loop until i3/sway replies,
     reads replies with a single `recv()`, which may return a partial reply,
-    and lets concurrent requests interleave. A connection that fails a
-    request is unusable, `main()` raises then."""
+    and lets concurrent requests interleave. Events have similar problems,
+    see `_EventSocket`. A connection that fails a request is unusable,
+    `main()` raises then."""
 
     REQUEST_TIMEOUT = 5
 
@@ -61,12 +90,26 @@ class I3Connection(Connection):
     async def connect(self) -> "I3Connection":
         await super().connect()
 
-        self._sub_socket = _WaitAllSocket(self._sub_socket)
+        self._sub_socket = _EventSocket(self._sub_socket)
         self._cmd_socket.setblocking(False)
         self._cmd_lock = asyncio.Lock()
         self._broken: BaseException | None = None
 
         return self
+
+    def _message_reader(self):
+        """Called when events arrive."""
+        try:
+            is_open = self._sub_socket.fill()
+
+            while self._sub_socket.has_event():
+                self._read_message()
+
+            if not is_open:
+                raise EOFError("connection closed by i3/sway")
+        except Exception as ex:
+            self._loop.remove_reader(self._sub_fd)
+            self.main_quit(_error=ex)
 
     async def _recv_exactly(self, size: int) -> bytes:
         buf = bytearray()

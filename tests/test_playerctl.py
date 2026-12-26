@@ -409,3 +409,87 @@ def test_ignored_players_are_not_asked(session, make_widget):
     assert not session.requests
     session.add("mpv.instance1", Status.PLAYING)
     assert len(session.requests) == 1
+
+
+@pytest.mark.display
+@pytest.mark.parametrize(
+    ("meta", "shown"),
+    [
+        ({"xesam:artist": "Artist"}, ("Artist", "Unknown Title", "0:00")),
+        ({"xesam:artist": ["Artist", "Other"]}, ("Artist", "Unknown Title", "0:00")),
+        ({"xesam:artist": 5}, ("Unknown Artist", "Unknown Title", "0:00")),
+        ({"xesam:artist": [5]}, ("Unknown Artist", "Unknown Title", "0:00")),
+        ({"xesam:title": ["Title"]}, ("Unknown Artist", "Title", "0:00")),
+        ({"xesam:title": {"a": 1}}, ("Unknown Artist", "Unknown Title", "0:00")),
+        ({"mpris:length": "61000000"}, ("Unknown Artist", "Unknown Title", "1:01")),
+        ({"mpris:length": 61e6}, ("Unknown Artist", "Unknown Title", "1:01")),
+        ({"mpris:length": "long"}, ("Unknown Artist", "Unknown Title", "0:00")),
+        ({"mpris:length": float("inf")}, ("Unknown Artist", "Unknown Title", "0:00")),
+        ({"mpris:length": [1]}, ("Unknown Artist", "Unknown Title", "0:00")),
+        ("metadata", ("Unknown Artist", "Unknown Title", "0:00")),
+    ],
+)
+def test_metadata_of_wrong_types(session, make_res_mgr, caplog, meta, shown):
+    res_mgr = make_res_mgr(
+        '[start.p]\ntype = "playerctl"\n'
+        '[[start.p.modules]]\ntype = "title"\nlabel_format = "{artist}|{title}"\n'
+        '[[start.p.modules]]\ntype = "time"\nlabel_format = "{total}"\n'
+        '[[start.p.modules]]\ntype = "volume"\n'
+    )
+    widget = playerctl.WidgetPlayerCtl("p", res_mgr)
+    player = session.add("mpv", Status.PLAYING)
+    session.answer()
+
+    player.set_metadata(meta)
+    player.handlers["volume"](player, float("nan"))
+
+    artist, title, total = shown
+    assert _shown(widget) == (f"{artist}|{title}", total)
+    assert widget.btn_volume.label.get_label() == "50%"
+    assert not caplog.records
+
+
+@pytest.mark.display
+def test_ticks_only_while_playing(session, make_widget, monkeypatch):
+    ticks = {}
+
+    def _timeout_add(_delay, func):
+        source = len(ticks) + 1
+        ticks[source] = func
+        return source
+
+    monkeypatch.setattr(GLib, "timeout_add", _timeout_add)
+    monkeypatch.setattr(GLib, "source_remove", ticks.pop)
+
+    widget = make_widget()
+    assert not ticks
+
+    player = session.add("mpv", Status.PLAYING)
+    session.answer()
+    session.answer()
+    (tick,) = ticks.values()
+    player.props.position = 5 * 10**6
+    assert tick() is GLib.SOURCE_CONTINUE
+    assert _shown(widget)[1] == "0:05/1:00"
+
+    player.set_status(Status.PLAYING)
+    assert len(ticks) == 1
+    player.set_status(Status.PAUSED)
+    assert not ticks
+    player.set_status(Status.PLAYING)
+    assert len(ticks) == 1
+    player.set_status(Status.STOPPED)
+    assert not ticks
+
+    # another player takes over, then exits
+    session.add("vlc", Status.PLAYING)
+    session.answer()
+    assert len(ticks) == 1
+    session.remove("vlc")
+    assert not ticks
+
+    # disabled while playing
+    player.set_status(Status.PLAYING)
+    assert len(ticks) == 1
+    widget.fail(ValueError("test"))
+    assert not ticks

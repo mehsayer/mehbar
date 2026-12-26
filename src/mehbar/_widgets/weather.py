@@ -28,15 +28,20 @@ class WidgetWeather(WidgetBase):
     thunderstorm; eight more entries, if given, are for the same conditions
     at night. The widget is hidden until the first forecast arrives.
 
-    Requests are made at most every `FETCH_INTERVAL` seconds, also across
-    restarts of the bar: shorter intervals show the cached weather."""
+    Requests are made about every `FETCH_INTERVAL` seconds at most, also
+    across restarts of the bar: shorter intervals show the cached weather.
+    While the provider cannot be reached, e.g. until the network is up, it is
+    tried again every `RETRY_DELAY` seconds."""
 
     TYPE = "weather"
     POLLING = True
     UNIQUE = False
 
-    # seconds between requests, failed ones included
+    # seconds between requests, those that the provider failed included
     FETCH_INTERVAL = 15 * 60
+    # updates may come slightly early by the wall clock, they are not skipped
+    FETCH_TOLERANCE = 10
+    RETRY_DELAY = 60
 
     FMT_FIELDS = [
         "temp",
@@ -167,15 +172,14 @@ class WidgetWeather(WidgetBase):
 
         self.set_available_i(True)
 
-    async def _update(self):
-        """Requests the weather, unless the latest request is recent."""
+    async def _update(self) -> bool:
+        """Requests the weather, unless the latest request is recent. Returns
+        `False` if the provider could not be reached."""
         now = time.time()
 
         # a negative age, e.g. after the clock was set back, is stale
-        if 0 <= now - self._fetched_at < self.FETCH_INTERVAL:
-            return
-
-        self._fetched_at = now
+        if 0 <= now - self._fetched_at < self.FETCH_INTERVAL - self.FETCH_TOLERANCE:
+            return True
 
         try:
             weather = await anyio.to_thread.run_sync(self._fetch)
@@ -188,14 +192,22 @@ class WidgetWeather(WidgetBase):
                     self.widget_name,
                     describe_exception(ex),
                 )
-            return
+
+            # an HTTP error is a reply
+            if isinstance(ex, OSError) and not isinstance(ex, urllib.error.HTTPError):
+                return False
+
+            self._fetched_at = now
+            return True
 
         self._failing = False
+        self._fetched_at = now
         self._weather = weather
         await anyio.to_thread.run_sync(
             self.cache.save, now, weather, self._location, self._coords
         )
         self._show(weather)
+        return True
 
     async def run(self):
         if (cached := await anyio.to_thread.run_sync(self.cache.load)) is not None:
@@ -203,4 +215,5 @@ class WidgetWeather(WidgetBase):
             self._show(self._weather)
 
         while await self.sleep_interval():
-            await self._update()
+            while not await self._update():
+                await anyio.sleep(self.RETRY_DELAY)

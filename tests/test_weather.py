@@ -1,4 +1,5 @@
 import http.client
+import urllib.error
 
 import pytest
 
@@ -8,6 +9,7 @@ from mehbar._widgets._weather import (
     OpenMeteo,
     OpenWeatherMap,
     Units,
+    Weather,
     apparent_temperature,
     compass,
 )
@@ -152,7 +154,6 @@ def test_weather_requests_are_cached(make_res_mgr, tmp_path, monkeypatch):
     import anyio
 
     from mehbar._widgets import weather as weather_module
-    from mehbar._widgets._weather import Weather
 
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     requests = []
@@ -181,10 +182,15 @@ def test_weather_requests_are_cached(make_res_mgr, tmp_path, monkeypatch):
     anyio.run(widget._update)
     assert len(requests) == 2
 
+    # an update that comes a bit early by the wall clock is not skipped
+    clock[0] += 15 * 60 - 0.01
+    anyio.run(widget._update)
+    assert len(requests) == 3
+
     # the clock was set back: the weather is stale
     clock[0] -= 3600
     anyio.run(widget._update)
-    assert len(requests) == 3
+    assert len(requests) == 4
 
     # a restarted bar uses the cached weather
     restarted = _widget()
@@ -221,3 +227,65 @@ def test_broken_reply_keeps_the_weather(
 
     anyio.run(WidgetWeather("w", res_mgr)._update)
     assert "cannot get the weather" in caplog.text
+
+
+@pytest.fixture
+def failing_widget(make_res_mgr, tmp_path, monkeypatch):
+    """Returns a function making a widget whose requests fail with `errors`,
+    one after another, and a list of its requests."""
+    from mehbar._widgets.weather import WidgetWeather
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setattr(WidgetWeather, "RETRY_DELAY", 0)
+
+    def _make(*errors):
+        errors, requests = list(errors), []
+
+        def _fetch(self, lat, lon):
+            requests.append((lat, lon))
+            if errors:
+                raise errors.pop(0)
+            return Weather(Condition.CLEAR, True, 20.0)
+
+        monkeypatch.setattr(OpenMeteo, "fetch", _fetch)
+        # without an interval, it is updated once
+        res_mgr = make_res_mgr(
+            '[end.w]\ntype = "weather"\nlatitude = 47.27\nlongitude = 11.39'
+        )
+        return WidgetWeather("w", res_mgr), requests
+
+    return _make
+
+
+@pytest.mark.display
+def test_unreachable_provider_is_tried_again(failing_widget, caplog):
+    import anyio
+
+    # e.g. the bar starts before the network is up
+    offline = urllib.error.URLError("name resolution failed")
+    widget, requests = failing_widget(offline, offline, TimeoutError())
+    anyio.run(widget.run)
+
+    assert len(requests) == 4
+    assert widget._weather is not None and widget._available
+    assert caplog.text.count("cannot get the weather") == 1
+
+
+@pytest.mark.display
+@pytest.mark.parametrize(
+    "error",
+    [
+        urllib.error.HTTPError("", 429, "Too Many Requests", None, None),
+        http.client.IncompleteRead(b"{", 100),
+        KeyError("current"),
+    ],
+)
+def test_failing_provider_is_not_asked_at_once(failing_widget, error):
+    import anyio
+
+    widget, requests = failing_widget(error)
+    anyio.run(widget.run)
+    assert len(requests) == 1
+
+    anyio.run(widget._update)
+    assert len(requests) == 1

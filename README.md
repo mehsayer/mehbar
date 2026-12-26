@@ -240,7 +240,8 @@ Notes:
   `{rpm}`. Without `path`, `{temp}` is the CPU temperature, `{rpm}` the speed
   of the fastest fan, and other fields name sensors as `psutil` reports them,
   e.g. `{k10temp/Tctl}`. Sensors repeated by chips of the same name, e.g. two
-  NVMe drives, are numbered: `{nvme/Composite}`, `{nvme/Composite#2}`.
+  NVMe drives, are numbered: `{nvme/Composite}`, `{nvme/Composite#2}`. Only
+  the sensors that are shown are read, others may wake up a sleeping drive.
 - `wifi` and `wired` use the `iface` interface, or the first one found.
   `wifi` backends: `NetworkManager`, `iwd`, `connman`, `wpa_supplicant` or
   `unmanaged`; `wired` backends: `NetworkManager`, `connman` or `unmanaged`.
@@ -250,6 +251,8 @@ Notes:
   `conv_map` maps other unit names to their size in bytes.
 - `rewrite` maps regular expressions to replacements, the first expression
   matching at the start of the text wins, e.g. `"Eng.+" = "EN"`.
+- `i3_kblayout` shows the layout of the keyboard whose layout was switched
+  last, of the first one until then. It needs sway.
 - `playerctl` modules: `previous`, `next`, `seek_back`, `seek_forward`,
   `shuffle`, `play_pause`, `title` (`{artist}`, `{album}`, `{title}`),
   `time` (`{current}`, `{total}`) and `volume` (`{percent}`), see
@@ -272,9 +275,10 @@ Notes:
 
   `location` is a place name, looked up with the Open-Meteo geocoding API.
   `units` are `metric`, the default, or `imperial`. The weather is
-  requested at most every 15 minutes, failed requests included, also across
-  restarts of the bar: it is cached in `$XDG_CACHE_HOME/mehbar`, and shorter
-  intervals show the cached weather. Ramp entries are for the conditions
+  requested at most every 15 minutes, also across restarts of the bar: it is
+  cached in `$XDG_CACHE_HOME/mehbar`, and shorter intervals show the cached
+  weather. If the provider cannot be reached, e.g. because the network is not
+  up yet, it is tried again every minute. Ramp entries are for the conditions
   clear, partly cloudy, cloudy, fog, drizzle, rain, snow and thunderstorm;
   eight more entries, if given, are used at night:
 

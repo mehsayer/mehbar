@@ -193,6 +193,35 @@ class IWDBackend(DBusFacade, WifiInfoQuery):
     # an object or interface that is gone
     UNAVAILABLE_ERROR_NAMES = frozenset({"org.freedesktop.DBus.Error.NotFound"})
 
+    # as of the latest change of the connection, see `_get_objects()`
+    _objects: dict[str, dict[str, dict]] = {}
+
+    def _get_objects(self, iface: str) -> dict[str, dict[str, dict]]:
+        """Returns all objects of iwd. There is one for each network around,
+        they are requested again only if the connection of `iface` has
+        changed. Other changes, e.g. of the address, come with that."""
+        for path, interfaces in self._objects.items():
+            if interfaces.get(self.DEVICE_IFACE, {}).get("Name") != iface:
+                continue
+
+            try:
+                station = self.get_all_props(path, self.STATION_IFACE)
+            except (DBusUnavailable, GLib.Error):
+                # e.g. powered off, or iwd was restarted
+                break
+
+            known = interfaces.get(self.STATION_IFACE, {})
+
+            if all(
+                station.get(prop) == known.get(prop)
+                for prop in ("State", "ConnectedNetwork")
+            ):
+                return self._objects
+            break
+
+        self._objects = self.get_managed_objects()
+        return self._objects
+
     def _get_rssi(
         self, stn_path: str, conn_netw: str, has_diagnostics: bool
     ) -> int | None:
@@ -222,7 +251,7 @@ class IWDBackend(DBusFacade, WifiInfoQuery):
     def get_info_(self, iface: str, options: NetOptions) -> WifiInfo:
         info = WifiInfo(iface, None, None, None)
 
-        objects = self.get_managed_objects()
+        objects = self._get_objects(iface)
 
         if not objects:
             raise CapabilityError("no 'iwd' managed objects found")
