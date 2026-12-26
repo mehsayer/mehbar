@@ -1,5 +1,7 @@
 from dataclasses import dataclass, field
 
+from mehbar.tools import read_attr
+
 from ._dbus_facade import is_null_path
 from ._net import (
     PATH_NET,
@@ -9,7 +11,6 @@ from ._net import (
     PolledNetWidget,
     ethernet_interfaces,
     fill_addresses,
-    read_attr,
 )
 
 
@@ -135,7 +136,7 @@ class WidgetWired(PolledNetWidget):
         "net.connman": "connman",
     }
 
-    FMT_FIELDS = ["ipv4", "ipv6", "hwaddr", "name", "iface", "ramp"]
+    FMT_FIELDS = ["ipv4", "ipv6", "hwaddr", "name", "iface"]
 
     def detect_iface(self) -> str | None:
         return next(iter(ethernet_interfaces()), None)

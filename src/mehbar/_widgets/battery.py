@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from mehbar.tools import FormattableTimeDelta
+from mehbar.tools import FormattableTimeDelta, read_attr
 from mehbar.widget import WidgetBase, spread_index
 
 POWER_SUPPLY_PATH = Path("/sys/class/power_supply")
@@ -17,16 +17,9 @@ class BatteryInfo:
     secsleft: int | None
 
 
-def _read(path: Path, name: str) -> str | None:
-    try:
-        return (path / name).read_text().strip()
-    except OSError:
-        return None
-
-
 def _read_int(path: Path, name: str) -> int | None:
     try:
-        return int(_read(path, name))  # type: ignore[arg-type]
+        return int(read_attr(path / name))  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
 
@@ -57,7 +50,7 @@ class _Battery:
                 break
 
         return cls(
-            (_read(path, "status") or "unknown").lower(),
+            (read_attr(path / "status") or "unknown").lower(),
             _read_int(path, "capacity"),
             unit,
             now,
@@ -75,10 +68,13 @@ def read_batteries(root: Path = POWER_SUPPLY_PATH) -> BatteryInfo | None:
     adapters_online: list[bool] = []
 
     for path in sorted(root.iterdir()) if root.is_dir() else []:
-        match _read(path, "type"):
+        match read_attr(path / "type"):
             case "Battery":
                 # skip batteries of peripherals, e.g. mice and headsets
-                if _read(path, "scope") == "Device" or _read(path, "present") == "0":
+                if (
+                    read_attr(path / "scope") == "Device"
+                    or read_attr(path / "present") == "0"
+                ):
                     continue
                 batteries.append(_Battery.read(path))
             case "Mains" | "USB":
@@ -151,9 +147,8 @@ class WidgetBattery(WidgetBase):
     on battery, plugged in. The widget is hidden while there are no
     batteries."""
 
-    MAX_CHARGE = 100
     TYPE = "battery"
-    DEFAULT_TOOLTIP = "Battery: {percent}%, {status} {timeleft:%h:%M}"
+    DEFAULT_TOOLTIP = "Battery: {percent}%, {status} {timeleft:%i:%M}"
     POLLING = True
 
     def ramp_index(self, ramp_level: int) -> int | None:
@@ -162,7 +157,9 @@ class WidgetBattery(WidgetBase):
 
         plugged, level = divmod(ramp_level, 1000)
         npairs = max(len(self.ramp) // 2, 1)
-        idx = spread_index(level, self.MAX_CHARGE, npairs) * 2 + (1 if plugged else 0)
+        idx = spread_index(level, self.max_ramp_level, npairs) * 2 + (
+            1 if plugged else 0
+        )
 
         return min(idx, len(self.ramp) - 1)
 

@@ -4,7 +4,3 @@ class BarConfigError(Exception):
 
 class CapabilityError(Exception):
     pass
-
-
-class WidgetTerminated(Exception):
-    pass

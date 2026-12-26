@@ -4,6 +4,7 @@ import math
 import os
 import string
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
@@ -26,9 +27,87 @@ def describe_exception(ex: BaseException) -> str:
     return type(ex).__name__
 
 
-def next_prime(num: int, offset: int = 0) -> int:
-    num += offset
+def number_option(
+    cfg: Mapping[str, Any],
+    name: str,
+    default: int | float,
+    low: int | float | None = None,
+    high: int | float | None = None,
+    *,
+    integer: bool = False,
+    clamp: bool = False,
+) -> int | float:
+    """Returns the number `cfg` sets for the option `name`. Raises
+    `BarConfigError` if it is not a number, or not in `low`..`high`: with
+    `clamp`, it is moved into that range instead."""
+    value = cfg.get(name, default)
+    kind = "an integer" if integer else "a number"
 
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int if integer else (int, float))
+        or (isinstance(value, float) and not math.isfinite(value))
+    ):
+        raise BarConfigError(f"'{name}' must be {kind}")
+
+    if low is not None and value < low:
+        if not clamp:
+            limits = f"of at least {low}" if high is None else f"in {low}..{high}"
+            raise BarConfigError(f"'{name}' must be {kind} {limits}")
+        return low
+
+    if high is not None and value > high:
+        if not clamp:
+            limits = f"of at most {high}" if low is None else f"in {low}..{high}"
+            raise BarConfigError(f"'{name}' must be {kind} {limits}")
+        return high
+
+    return value
+
+
+def bool_option(cfg: Mapping[str, Any], name: str, default: bool) -> bool:
+    """Returns what `cfg` sets for the option `name`. Raises `BarConfigError`
+    if it is neither true nor false."""
+    if not isinstance(value := cfg.get(name, default), bool):
+        raise BarConfigError(f"'{name}' must be true or false")
+    return value
+
+
+def read_attr(path: Path) -> str | None:
+    """Returns the text of a sysfs attribute, or `None` if it cannot be read:
+    e.g. there is no such file, or reading the device failed."""
+    try:
+        return path.read_text(errors="replace").strip()
+    except OSError:
+        return None
+
+
+def valid_text(text: str) -> str:
+    """Replaces surrogates, which JSON may contain and GTK does not accept."""
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return text.encode(errors="replace").decode()
+    return text
+
+
+def next_boundary(now: float, period: float) -> float:
+    """Returns when the next `period` begins, in seconds since the epoch.
+    Periods begin at multiples of their length in local time, e.g. those of a
+    day at midnight."""
+    offset = time.localtime(now).tm_gmtoff
+    boundary = ((now + offset) // period + 1) * period - offset
+
+    # daylight saving time may begin or end before that
+    shift = time.localtime(boundary).tm_gmtoff - offset
+
+    if shift % period and boundary - shift > now:
+        boundary -= shift
+
+    return boundary
+
+
+def next_prime(num: int) -> int:
     while not is_prime(num):
         num += 1
     return num
@@ -49,7 +128,7 @@ def overlay_dict_r(
 ):
     """Recursively merges `top` into `bottom` in place, values from `top` win."""
     if depth > max_depth:
-        raise ValueError(f"maximum nesting depth exceeded: {max_depth}")
+        raise BarConfigError(f"more than {max_depth} levels of nested options")
 
     for ktop, vtop in top.items():
         if isinstance(vtop, Mapping):
@@ -192,6 +271,20 @@ def _join_format(items: Sequence[tuple[str, str | None, str, str]]) -> str:
     return "".join(out)
 
 
+def check_format(format_string: str | None):
+    """Raises `BarConfigError` if the string cannot be formatted."""
+    if not format_string:
+        return
+
+    try:
+        for _, _, spec, conv in _parse_format(format_string):
+            if conv and conv not in "rsa":
+                raise ValueError(f"unknown conversion '!{conv}'")
+            check_format(spec)
+    except ValueError as ex:
+        raise BarConfigError(f"invalid format '{format_string}': {ex}") from ex
+
+
 def split_format(format_string: str | None, field: str) -> tuple[str, str, str] | None:
     """Splits `format_string` around the first replacement field named
     `field`, returns the text before it, the field itself and the text after
@@ -267,7 +360,7 @@ class OptionalFormatter(string.Formatter):
 
             try:
                 out.append(self.format_field(value, spec))
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 out.append(str(value))
 
         return "".join(out)

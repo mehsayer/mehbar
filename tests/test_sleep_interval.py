@@ -28,6 +28,11 @@ class _Clock:
         assert self.sleeps < 10_000, "sleeps forever"
 
 
+@pytest.fixture(autouse=True)
+def utc(local_time):
+    local_time("UTC")
+
+
 @pytest.fixture
 def make_clock(monkeypatch):
     def _make(wall=1000.0, steps=None):

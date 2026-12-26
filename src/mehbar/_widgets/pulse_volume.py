@@ -14,10 +14,9 @@ from pulsectl import (
 )
 from pulsectl_asyncio import PulseAsync
 
-from mehbar.exceptions import BarConfigError
 from mehbar.resource_manager import ResourceManager
-from mehbar.tools import describe_exception
-from mehbar.widget import RequestQueue, WidgetBase, spread_index
+from mehbar.tools import describe_exception, number_option
+from mehbar.widget import RequestQueue, WidgetBase
 
 
 def change_volumes(values: list[float], delta: float, limit: float) -> list[float]:
@@ -40,16 +39,20 @@ class Pulse(PulseAsync):
 
 class WidgetPulseVolume(WidgetBase):
     """Shows the sink volume, at most `max_volume` percent. Scroll changes
-    the volume up to `max_volume`, right click toggles mute. The first ramp entry is shown when muted, the rest is spread over
-    0..`max_volume` percent. The widget is hidden while the sound server or
-    the sink is not available."""
+    the volume up to `max_volume`, right click toggles mute. The first ramp
+    entry is shown when muted, the rest is spread over 0..`max_volume`
+    percent. The widget is hidden while the sound server or the sink is not
+    available."""
 
     TYPE = "pulse_volume"
+    RAMP_FIRST_OFF = True
     DEFAULT_TOOLTIP = "Volume: {percent}%"
     DEFAULT_VOLUME = 100
     MAX_VOLUME = 200
     MIN_VOLUME = 20
     DEFAULT_DELTA = 10
+    MIN_DELTA = 0.1
+    MAX_DELTA = 100
     # shorter than the time the bar waits for widgets to stop
     CONNECT_TIMEOUT = 2
     RECONNECT_DELAY = 2
@@ -62,17 +65,26 @@ class WidgetPulseVolume(WidgetBase):
 
         self.sink_name = self.cfg.get("sink_name", "@DEFAULT_SINK@")
 
-        max_volume_ = self.cfg.get("max_volume", self.DEFAULT_VOLUME)
-        vol_delta = self.cfg.get("volume_delta", self.DEFAULT_DELTA)
-
-        if not isinstance(max_volume_, (int, float)):
-            raise BarConfigError("'max_volume' must be a number")
-
-        if not isinstance(vol_delta, (int, float)) or not 0 < vol_delta <= 100:
-            raise BarConfigError("'volume_delta' must be a number in 1..100")
-
-        self.max_volume = max(min(max_volume_, self.MAX_VOLUME), self.MIN_VOLUME)
-        self.vol_delta = vol_delta / 100
+        # percent
+        self.max_volume = number_option(
+            self.cfg,
+            "max_volume",
+            self.DEFAULT_VOLUME,
+            self.MIN_VOLUME,
+            self.MAX_VOLUME,
+            clamp=True,
+        )
+        self.max_ramp_level = self.cfg.get("max_ramp_level", self.max_volume)
+        self.vol_delta = (
+            number_option(
+                self.cfg,
+                "volume_delta",
+                self.DEFAULT_DELTA,
+                self.MIN_DELTA,
+                self.MAX_DELTA,
+            )
+            / 100
+        )
 
         # volume changes by a delta, None toggles mute
         self.requests = RequestQueue(res_mgr.loop)
@@ -82,15 +94,6 @@ class WidgetPulseVolume(WidgetBase):
             partial(self.requests.put, self.vol_delta),
             partial(self.requests.put, -self.vol_delta),
         )
-
-    def ramp_index(self, ramp_level: int) -> int | None:
-        if ramp_level < 0 or not self.ramp:
-            return None
-
-        if ramp_level > self.max_volume or len(self.ramp) == 1:
-            return 0
-
-        return 1 + spread_index(ramp_level, self.max_volume, len(self.ramp) - 1)
 
     @staticmethod
     async def _op(coro_func, *args):
@@ -113,12 +116,9 @@ class WidgetPulseVolume(WidgetBase):
         # e.g. raised above the limit elsewhere
         volume = min(round(sink.volume.value_flat * 100), self.max_volume)
 
-        if sink.mute:
-            ramp_level = self.max_volume + 1
-        else:
-            ramp_level = min(volume, self.max_volume)
-
-        self.set_new_content_i(ramp_level, percent=volume, muted=bool(sink.mute))
+        self.set_new_content_i(
+            -1 if sink.mute else volume, percent=volume, muted=bool(sink.mute)
+        )
 
     async def _resolve_sink(self, pulse):
         try:

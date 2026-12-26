@@ -13,6 +13,7 @@ from gi.repository import Gio, GLib, Gtk, Playerctl  # type: ignore
 
 from mehbar.exceptions import BarConfigError
 from mehbar.resource_manager import ResourceManager
+from mehbar.tools import bool_option, number_option
 from mehbar.widget import BarWidget, HorizontalScroller, WidgetBase, WidgetContent
 
 
@@ -152,6 +153,7 @@ class WidgetPlayerCtl(BarWidget):
     main thread: Playerctl signals are delivered there."""
 
     DEFAULT_SEEK_OFFSET = 10
+    MAX_SEEK_OFFSET = 86400
     TICKER_STEP = 10
 
     # for players that are not ready yet when they appear
@@ -216,14 +218,21 @@ class WidgetPlayerCtl(BarWidget):
         # any player if empty
         self.player_names = set(player_names)
 
-        self.always_show = self.cfg.get("always_show", True)
-        self.tick_ms = min(max(self.cfg.get("tick_ms", 500), 10), 2000)
-        self.seek_offset = self.cfg.get("seek_offset", self.DEFAULT_SEEK_OFFSET)
+        self.always_show = bool_option(self.cfg, "always_show", True)
+        self.tick_ms = int(
+            number_option(self.cfg, "tick_ms", 500, 10, 2000, clamp=True)
+        )
+        # seconds
+        self.seek_offset = number_option(
+            self.cfg, "seek_offset", self.DEFAULT_SEEK_OFFSET, 0, self.MAX_SEEK_OFFSET
+        )
 
         modules = self.cfg.get("modules") or self.DEFAULT_MODULES
 
-        if not isinstance(modules, list):
-            raise BarConfigError("'modules' must be a list")
+        if not isinstance(modules, list) or not all(
+            isinstance(module, dict) for module in modules
+        ):
+            raise BarConfigError("'modules' must be a list of tables")
 
         self.player: Playerctl.Player | None = None
         # whether the player is stopped, nothing of it is shown then
@@ -344,10 +353,7 @@ class WidgetPlayerCtl(BarWidget):
                 self._add_title(module)
 
     def _add_title(self, module: dict[str, Any]):
-        scroll_speed = module.get("scroll_speed", 10)
-        scroll_width = module.get("scroll_width", 0)
-
-        self.ticker = module.get("ticker", False)
+        self.ticker = bool_option(module, "ticker", False)
         self.btn_title = PlayerctlButton(
             "playerctl-title",
             self.res_mgr,
@@ -355,8 +361,8 @@ class WidgetPlayerCtl(BarWidget):
             module.get("label_empty", ""),
         )
 
-        scroller = HorizontalScroller(
-            self.btn_title, scroll_width, scroll_speed, self.guard
+        scroller = HorizontalScroller.from_options(
+            self.btn_title, module, self.guard, wheel=not self.has_scroll_command
         )
 
         # the ticker scrolls only if the width is limited

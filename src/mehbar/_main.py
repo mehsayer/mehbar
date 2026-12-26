@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import faulthandler
+import gc
 import logging
 import os
 import signal
@@ -54,7 +55,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Gtk4LayerShell  # type: ignore
 from . import _widgets
 from .exceptions import BarConfigError
 from .resource_manager import ResourceManager
-from .tools import describe_exception
+from .tools import bool_option, describe_exception, number_option
 from .watchdog import FrameWatchdog, LoopWatchdog, SurfaceCommitter
 from .widget import BarWidget
 
@@ -67,6 +68,8 @@ class MehBarGUI(Gtk.ApplicationWindow):
     }
     MIN_HEIGHT = 24
     MIN_WIDTH = 256
+    # of the bar and its gaps
+    MAX_SIZE = 32767
     DEFAULT_ANCHOR = "top"
     DEFAULT_LAYER = "top"
     DEFAULT_HOMOGENEOUS = True
@@ -109,16 +112,13 @@ class MehBarGUI(Gtk.ApplicationWindow):
         bar_cfg = self.res_mgr.bar_cfg
 
         # e.g. misspelled ones
-        if unknown := sorted(set(bar_cfg) - self.BAR_OPTIONS):
+        if unknown := sorted(map(str, set(bar_cfg) - self.BAR_OPTIONS)):
             logging.warning("unknown [bar] options: %s", ", ".join(unknown))
 
         if bar_cfg.get("tooltip_trigger", "hover") not in BarWidget.TOOLTIP_TRIGGERS:
             raise BarConfigError("'tooltip_trigger' must be 'hover' or 'click'")
 
-        is_homogeneous = bar_cfg.get("homogeneous", self.DEFAULT_HOMOGENEOUS)
-
-        if not isinstance(is_homogeneous, bool):
-            raise BarConfigError("'homogeneous' must be true or false")
+        is_homogeneous = bool_option(bar_cfg, "homogeneous", self.DEFAULT_HOMOGENEOUS)
 
         self._setup_layer_shell(bar_cfg)
 
@@ -176,18 +176,16 @@ class MehBarGUI(Gtk.ApplicationWindow):
             logging.warning("unknown bar layer '%s'", layer_name)
             layer = self.LAYER_MAP[self.DEFAULT_LAYER]
 
-        height = bar_cfg.get("height", self.MIN_HEIGHT)
-        if not isinstance(height, int) or isinstance(height, bool) or height < 1:
-            raise BarConfigError("bar height must be a positive integer")
-
-        width = bar_cfg.get("width", 0)
-        if not isinstance(width, int) or isinstance(width, bool):
-            raise BarConfigError("bar width must be an integer")
-
+        height = number_option(
+            bar_cfg, "height", self.MIN_HEIGHT, 1, self.MAX_SIZE, integer=True
+        )
+        width = number_option(
+            bar_cfg, "width", 0, None, self.MAX_SIZE, integer=True, clamp=True
+        )
         gaps = bar_cfg.get("gaps", [0, 0, 0, 0])
 
         if not isinstance(gaps, list) or not all(
-            isinstance(gap, int) and gap >= 0 for gap in gaps
+            isinstance(gap, int) and 0 <= gap <= self.MAX_SIZE for gap in gaps
         ):
             logging.warning("bar gaps must be a list of non-negative integers")
             gaps = [0, 0, 0, 0]
@@ -237,7 +235,10 @@ class MehBarGUI(Gtk.ApplicationWindow):
         def _changed(*_):
             if self.res_mgr.update_color_scheme():
                 logging.info("color scheme changed to '%s'", self.res_mgr.color_scheme)
-                self._load_css()
+                try:
+                    self._load_css()
+                except OSError as ex:
+                    logging.error("the style sheets stay as they are: %s", ex)
 
         # GTK 4.20 follows the color scheme of the desktop portal or GSettings
         settings = Gtk.Settings.get_default()
@@ -257,6 +258,8 @@ class MehBarGUI(Gtk.ApplicationWindow):
     def _load_css(self):
         """Loads the style sheets of the color scheme, replacing loaded ones."""
         display = Gdk.Display.get_default()
+        # read first, the loaded ones stay if that fails
+        style_sheets = self.res_mgr.get_css()
 
         for provider in self._css_providers:
             Gtk.StyleContext.remove_provider_for_display(display, provider)
@@ -264,7 +267,7 @@ class MehBarGUI(Gtk.ApplicationWindow):
         self._css_providers.clear()
 
         # later style sheets take precedence
-        for prio, (label, css) in enumerate(self.res_mgr.get_css()):
+        for prio, (label, css) in enumerate(style_sheets):
 
             def _on_error(_provider, section, error, label=label):
                 loc = section.get_start_location()
@@ -307,6 +310,7 @@ class MehBarGUI(Gtk.ApplicationWindow):
     def _create_widgets(self) -> list[tuple[str, BarWidget]]:
         widgets = []
         unique_types: set[str] = set()
+        failed = False
 
         for section in self.SECTION_NAMES:
             box = self.boxes[section]
@@ -315,6 +319,7 @@ class MehBarGUI(Gtk.ApplicationWindow):
                 try:
                     widget = self._new_widget(name, unique_types)
                 except Exception as ex:
+                    failed = True
                     logging.error(
                         "disabling widget '%s' of type '%s': %s",
                         name,
@@ -324,6 +329,11 @@ class MehBarGUI(Gtk.ApplicationWindow):
                 else:
                     box.append(widget)
                     widgets.append((name, widget))
+
+        # frees what is left of failed widgets here: garbage is otherwise
+        # collected by any thread, and GTK is not thread-safe
+        if failed:
+            gc.collect()
 
         return widgets
 

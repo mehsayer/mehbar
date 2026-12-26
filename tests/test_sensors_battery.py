@@ -2,7 +2,7 @@ import anyio
 import pytest
 
 from mehbar._widgets import _sensors
-from mehbar._widgets._sensors import check_fields, find_sensors
+from mehbar._widgets._sensors import find_sensors
 from mehbar._widgets.battery import read_batteries
 from mehbar.exceptions import BarConfigError
 
@@ -176,13 +176,6 @@ def test_cpu_temperature_is_preferred():
     assert auto_value({}) is None
 
 
-def test_check_fields():
-    assert check_fields(["temp", "ramp"], ["temp"]) == ["temp"]
-
-    with pytest.raises(BarConfigError, match="'bogus'"):
-        check_fields(["bogus"], ["temp"])
-
-
 def _supply(root, name, **attrs):
     path = root / name
     path.mkdir()
@@ -224,3 +217,85 @@ def test_usb_pd_adapters_are_plugged(tmp_path, online, plugged):
     _supply(tmp_path, "BAT0", type="Battery", status="Not charging", capacity=80)
 
     assert read_batteries(tmp_path).plugged is plugged
+
+
+# Reading
+
+
+def test_old_drivers(tmp_path, monkeypatch):
+    # their files are in the directory of the device
+    device = tmp_path / "class/hwmon/hwmon0/device"
+    device.mkdir(parents=True)
+    (device / "name").write_text("old")
+    (device / "temp1_input").write_text("41000")
+    # without a name
+    unnamed = tmp_path / "class/hwmon/hwmon1"
+    unnamed.mkdir()
+    (unnamed / "temp1_input").write_text("99000")
+    monkeypatch.setattr(_sensors, "PATH_SYS", tmp_path)
+
+    assert list(find_sensors("temp")) == ["old"]
+
+
+def test_readings_are_read_once():
+    reads = []
+
+    def _read(path):
+        reads.append(path)
+        if path == "bad":
+            raise OSError("cannot read")
+        return 5
+
+    readings = _sensors.SensorReadings({"a": "good", "b": "bad"}, _read)
+    assert readings["a"] == readings["a"] == 5
+    assert "b" not in readings and "b" not in readings
+    assert dict(readings) == {"a": 5} and len(readings) == 1
+    assert reads == ["good", "bad"]
+
+
+@pytest.mark.parametrize("source", [None, 5, "", "none", "NULL"])
+def test_no_source_path(source):
+    assert _sensors.get_source_path(source) is None
+
+
+def test_source_path(tmp_path):
+    (tmp_path / "temp").touch()
+    assert _sensors.get_source_path(str(tmp_path / "temp")) == tmp_path / "temp"
+    with pytest.raises(BarConfigError, match="source file does not exist"):
+        _sensors.get_source_path(str(tmp_path))
+
+
+@pytest.mark.display
+def test_temperature_of_a_file(new_widget, poll, tmp_path):
+    path = tmp_path / "temp"
+    path.write_text("41600\n")
+    options = f'interval = 3\nlabel = "{{temp}}"\npath = "{path}"\n'
+    contents = ["41600", "strange", "-5000", "999000"]
+
+    def _write(idx):
+        path.write_text(contents[idx])
+
+    widget = new_widget("temperature", options)
+    levels = []
+    apply = widget.set_new_content_i
+    widget.set_new_content_i = lambda lvl, **f: (levels.append(lvl), apply(lvl, **f))
+    states = poll(widget, 4, _write)
+    assert [available for available, _ in states] == [True, False, True, True]
+    assert [states[idx][1]["temp"] for idx in (0, 2, 3)] == [42, -5, 999]
+    # within the ramp
+    assert levels == [42, 0, 100]
+
+    # a wrong file
+    path.write_text("strange")
+    with pytest.raises(ValueError):
+        poll(new_widget("temperature", options))
+
+    # sensors are not fields of a file
+    with pytest.raises(BarConfigError, match="unknown fields: 'k10temp/Tctl'"):
+        new_widget("temperature", options + 'tooltip = "{k10temp/Tctl}"')
+
+
+@pytest.mark.display
+def test_invalid_maximum(new_widget):
+    with pytest.raises(BarConfigError, match="'max_temp' must be a number"):
+        new_widget("temperature", 'interval = 3\nlabel = "x"\nmax_temp = "hot"')

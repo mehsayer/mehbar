@@ -1,6 +1,7 @@
 from i3ipc import Event, WindowEvent
 
 from mehbar.resource_manager import ResourceManager
+from mehbar.tools import bool_option
 from mehbar.widget import RewriteMixin, WidgetBase
 
 from ._i3 import I3Connection, I3WidgetMixin
@@ -17,7 +18,7 @@ class WidgetI3Window(I3WidgetMixin, RewriteMixin, WidgetBase):
     def __init__(self, name: str, res_mgr: ResourceManager):
         super().__init__(name, res_mgr)
 
-        self.always_show = self.cfg.get("always_show", True)
+        self.always_show = bool_option(self.cfg, "always_show", True)
 
         # of the latest update or request, event loop thread only
         self._seq = 0

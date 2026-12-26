@@ -96,3 +96,10 @@ def test_stop_command_stops_the_whole_pipeline():
 
     assert proc.returncode is not None
     assert not _group_alive(proc.pid)
+
+
+def test_read_last_line_of_blank_files(tmp_path):
+    path = tmp_path / "f"
+    for text in ("", "\n", " \n" * 10_000):
+        path.write_text(text)
+        assert read_last_line(path) is None

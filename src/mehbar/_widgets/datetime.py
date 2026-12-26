@@ -3,7 +3,6 @@ from datetime import datetime
 
 from gi.repository import Gtk  # type: ignore
 
-from mehbar.resource_manager import ResourceManager
 from mehbar.widget import WidgetBase
 
 
@@ -17,12 +16,8 @@ class WidgetDateTime(WidgetBase):
     RELAX_INTERVAL = False
     ALIGN_INTERVAL = True
 
-    MAX_HOURS = 24
-
-    def __init__(self, name: str, res_mgr: ResourceManager):
-        super().__init__(name, res_mgr)
-
-        self.max_ramp_level = self.MAX_HOURS
+    # hours
+    DEFAULT_MAX_RAMP_LEVEL = 24
 
     def build_tooltip(self) -> Gtk.Widget | None:
         if self.tooltip_content is not None or self._shown_tooltip:

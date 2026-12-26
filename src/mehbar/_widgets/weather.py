@@ -7,7 +7,7 @@ import anyio
 
 from mehbar.exceptions import BarConfigError
 from mehbar.resource_manager import ResourceManager
-from mehbar.tools import describe_exception, get_cache_home
+from mehbar.tools import describe_exception, get_cache_home, number_option
 from mehbar.widget import WidgetBase
 
 from ._weather import (
@@ -35,7 +35,6 @@ class WidgetWeather(WidgetBase):
 
     TYPE = "weather"
     POLLING = True
-    UNIQUE = False
 
     # seconds between requests, those that the provider failed included
     FETCH_INTERVAL = 15 * 60
@@ -53,7 +52,6 @@ class WidgetWeather(WidgetBase):
         "location",
         "temp_unit",
         "speed_unit",
-        "ramp",
     ]
 
     DEFAULT_TOOLTIP = (
@@ -99,14 +97,16 @@ class WidgetWeather(WidgetBase):
         self.provider = provider_cls(self.units, api_key)
 
         location = self.cfg.get("location")
-        lat, lon = self.cfg.get("latitude"), self.cfg.get("longitude")
+        lat, lon = None, None
 
         if location is not None:
             if not isinstance(location, str) or not location:
                 raise BarConfigError("'location' must be a place name")
             self._coords: tuple[float, float] | None = None
             self._location = location
-        elif isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+        elif "latitude" in self.cfg and "longitude" in self.cfg:
+            lat = number_option(self.cfg, "latitude", 0, -90, 90)
+            lon = number_option(self.cfg, "longitude", 0, -180, 180)
             self._coords = (lat, lon)
             self._location = f"{lat:.2f}, {lon:.2f}"
         else:
@@ -114,8 +114,7 @@ class WidgetWeather(WidgetBase):
                 "'location', or 'latitude' and 'longitude', must be set"
             )
 
-        if unknown := set(self.label_fields()) - set(self.FMT_FIELDS):
-            raise BarConfigError(f"unknown label fields: {', '.join(sorted(unknown))}")
+        self.used_fields(self.FMT_FIELDS)
 
         self.cache = WeatherCache(get_cache_home(), provider, location, lat, lon, units)
 

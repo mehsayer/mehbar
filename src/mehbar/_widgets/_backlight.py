@@ -9,8 +9,10 @@ import operator
 import os
 import re
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import anyio
 from gi.repository import GLib  # type: ignore
@@ -80,8 +82,9 @@ class BacklightInterface:
             wr_file_obj = io.FileIO(self.fd, "w", closefd=False)
             self.wr_handle = anyio.wrap_file(wr_file_obj)
 
-        if (nwritten := await self.wr_handle.write(data)) < len(data):
-            raise IOError("not all data is written")
+        # `None` if the device is busy
+        if (nwritten := await self.wr_handle.write(data) or 0) < len(data):
+            raise OSError(errno.EIO, "not all data is written")
         return nwritten
 
     async def fd_read_async(self, length: int) -> bytes:
@@ -89,7 +92,8 @@ class BacklightInterface:
             rd_file_obj = io.FileIO(self.fd, "r", closefd=False)
             self.rd_handle = anyio.wrap_file(rd_file_obj)
 
-        return await self.rd_handle.read(length)
+        # `None` if there is nothing to read
+        return await self.rd_handle.read(length) or b""
 
     @classmethod
     def i2c_to_drm(cls, dev_num: int) -> str | None:
@@ -186,20 +190,44 @@ class BacklightInterface:
         return (name, serial)
 
     async def init(self):
+        """Finds the device and opens it."""
         raise NotImplementedError()
+
+    async def reopen(self):
+        """Called before the device is used again after an error."""
+        await self.init()
+
+    async def _get_raw(self) -> int:
+        """Returns the hardware level, 0..`device.max_level`."""
+        raise NotImplementedError()
+
+    async def _set_raw(self, raw: int) -> int:
+        """Returns the hardware level afterwards."""
+        raise NotImplementedError()
+
+    def _opened_device(self) -> BacklightDevice:
+        if self.device is None:
+            raise OSError(errno.ENODEV, "the device is not open")
+        return self.device
 
     async def get_level(self) -> float:
-        raise NotImplementedError()
-
-    async def set_level(self, value: int | float):
-        raise NotImplementedError()
+        """Returns the level in percent."""
+        device = self._opened_device()
+        return await self._get_raw() / device.mul
 
     async def change_level(self, delta: int | float) -> float:
-        curr_level = await self.get_level()
-        await anyio.lowlevel.checkpoint()
-        level = curr_level + delta
-        await self.set_level(level)
-        return level
+        """Changes the level by `delta` percent, or at least one hardware
+        level: panels may have as few as ten. Returns the new level."""
+        device = self._opened_device()
+
+        raw = await self._get_raw()
+        target = round(raw + delta * device.mul)
+
+        if target == raw and delta != 0:
+            target = raw + (1 if delta > 0 else -1)
+
+        target = max(0, min(target, int(device.max_level)))
+        return await self._set_raw(target) / device.mul
 
     async def close(self):
         self.device = None
@@ -244,8 +272,6 @@ class LogindSession(DBusFacade):
 
 class BacklightACPI(BacklightInterface):
     PATH_BL = "/sys/class/backlight"
-    PATH_I2C_BUS = "/sys/bus/i2c/devices/"
-    GLOB_DRM_EDID = "card*/edid"
     GLOB_DRM_BR = "ddc/**/*backlight*/**/actual_brightness"
 
     def __init__(self, disp: str | int | None = None):
@@ -383,64 +409,37 @@ class BacklightACPI(BacklightInterface):
             # writing usually needs a udev rule, logind is used otherwise
             self.fd = os.open(self.device.path / "brightness", os.O_RDONLY)
 
-    def _get_raw(self) -> int:
+    async def _get_raw(self) -> int:
         buff = os.pread(self.fd, 16, 0)
         return int(buff.decode("ascii").strip() or 0)
 
-    async def _set_raw(self, raw: int):
-        if self.device is None:
-            return
-
-        raw = max(0, min(raw, int(self.device.max_level)))
+    async def _set_raw(self, raw: int) -> int:
+        path = self._opened_device().path
 
         if self.wr_fd is None:
             try:
-                self.wr_fd = os.open(self.device.path / "brightness", os.O_WRONLY)
+                self.wr_fd = os.open(path / "brightness", os.O_WRONLY)
             except PermissionError:
                 self.wr_fd = -1
 
         if self.wr_fd >= 0:
             os.pwrite(self.wr_fd, str(raw).encode(), 0)
-            return
-
-        try:
-            await anyio.to_thread.run_sync(
-                LogindSession().set_brightness, self.device.path.name, raw
-            )
-        except (GLib.Error, DBusUnavailable) as ex:
-            # e.g. no logind, or an inactive session: the brightness stays
-            logging.warning(
-                "%s: cannot set the brightness, no write access and logind failed: %s",
-                self.device.path.name,
-                getattr(ex, "message", ex),
-            )
-
-    async def get_level(self) -> float:
-        if self.device is None:
-            return 0.0
-        return self._get_raw() / self.device.mul
-
-    async def set_level(self, value: int | float):
-        if self.device is not None:
-            await self._set_raw(round(value * self.device.mul))
-
-    async def change_level(self, delta: int | float) -> float:
-        """Steps by at least one hardware level, panels may have as few as
-        ten. Returns the new level."""
-        if self.device is None:
-            return 0.0
-
-        raw = self._get_raw()
-        target = round(raw + delta * self.device.mul)
-
-        if target == raw and delta != 0:
-            target = raw + (1 if delta > 0 else -1)
-
-        target = max(0, min(target, int(self.device.max_level)))
-        await self._set_raw(target)
+        else:
+            try:
+                await anyio.to_thread.run_sync(
+                    LogindSession().set_brightness, path.name, raw
+                )
+            except (GLib.Error, DBusUnavailable) as ex:
+                # e.g. no logind, or an inactive session: the brightness stays
+                logging.warning(
+                    "%s: cannot set the brightness, no write access and logind "
+                    "failed: %s",
+                    path.name,
+                    getattr(ex, "message", ex),
+                )
 
         # what the device shows, the change may have failed
-        return self._get_raw() / self.device.mul
+        return await self._get_raw()
 
     async def close(self):
         if self.wr_fd is not None and self.wr_fd >= 0:
@@ -451,7 +450,8 @@ class BacklightACPI(BacklightInterface):
 
 class BacklightDDCCI(BacklightInterface):
     # see https://boichat.ch/nicolas/ddcci/specs.html
-    API_PAUSE_MIN = 0.03
+    # monitors miss a request now and then
+    ATTEMPTS = 3
     BUFFSZ_READ = 8
     I2C_ADDR_EDID = 0x50  # this is an address not an index, use ioctl on it
     I2C_CHG = 0x03  # change a value command
@@ -535,7 +535,7 @@ class BacklightDDCCI(BacklightInterface):
             if name is not None or serial is not None:
                 try:
                     self._open_sync(i2c_dev, self.I2C_ADDR_TX)
-                    max_level = (await self.read(self.I2C_IDX_BL))[0]
+                    max_level = (await self._read_feature(self.I2C_IDX_BL))[0]
                     mul = max_level / 100
                 except (OSError, ValueError, IndexError):
                     pass
@@ -592,6 +592,13 @@ class BacklightDDCCI(BacklightInterface):
         if self.fd < 0:
             self._open_sync(self.device.path, self.I2C_ADDR_TX)
 
+    async def reopen(self):
+        # the monitor may only be off: the buses are not probed again for it
+        device = self._opened_device()
+        await self.close()
+        self.device = device
+        self._open_sync(device.path, self.I2C_ADDR_TX)
+
     def _open_sync(self, path: str | Path, addr: int) -> int:
 
         self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
@@ -617,7 +624,9 @@ class BacklightDDCCI(BacklightInterface):
     async def _read(self, n: int) -> bytes:
 
         buff = await self.fd_read_async(n + 3)
-        # buff = os.read(self.fd, n + 3)
+
+        if len(buff) < 3:
+            raise ValueError("no response")
 
         if buff[0] != self.I2C_SRC_ADDR:
             raise ValueError("response from unknown source")
@@ -638,13 +647,34 @@ class BacklightDDCCI(BacklightInterface):
 
         return await self.fd_write_async(msg)
 
-    async def write(self, vcpopcode: int, value: int) -> int:
-        return await self._write(self.I2C_CHG, vcpopcode, *value.to_bytes(2, "big"))
+    async def _retry(self, func: Callable, *args: Any) -> Any:
+        for attempt in range(1, self.ATTEMPTS + 1):
+            try:
+                return await func(*args)
+            except (OSError, ValueError) as ex:
+                if attempt == self.ATTEMPTS:
+                    raise
+                logging.debug("DDC/CI attempt %d failed: %s", attempt, ex)
+                await anyio.sleep(self.API_PAUSE)
+
+    async def write(self, vcpopcode: int, value: int):
+        await self._retry(
+            self._write, self.I2C_CHG, vcpopcode, *value.to_bytes(2, "big")
+        )
+        # until the monitor takes the next request
+        await anyio.sleep(self.API_PAUSE)
 
     async def read(self, vcpopcode: int) -> tuple[int, int]:
+        """Returns the maximum and the current value."""
+        return await self._retry(self._read_feature, vcpopcode)
+
+    async def _read_feature(self, vcpopcode: int) -> tuple[int, int]:
         await self._write(self.I2C_READ, vcpopcode)
         await anyio.sleep(self.API_PAUSE)
         buff = await self._read(self.BUFFSZ_READ)
+
+        if len(buff) < self.BUFFSZ_READ:
+            raise ValueError("incomplete response")
 
         if buff[0] != self.I2C_PRE_VALUE:
             raise ValueError("not a feature response")
@@ -661,16 +691,13 @@ class BacklightDDCCI(BacklightInterface):
     async def get_edid(self) -> tuple[str | None, str | None]:
         await self.fd_write_async(self.I2C_IDX_EDID.to_bytes())
         await anyio.sleep(self.API_PAUSE)
-        # buff = os.read(self.fd, self.BUFFSZ_EDID)
         buff = await self.fd_read_async(self.BUFFSZ_EDID)
         return self.get_dev_id(buff)
 
-    async def get_level(self) -> float:
-        if self.device is None:
-            return 0.0
-        return (await self.read(self.I2C_IDX_BL))[1] / self.device.mul
+    async def _get_raw(self) -> int:
+        return (await self.read(self.I2C_IDX_BL))[1]
 
-    async def set_level(self, value: int | float):
-        if self.device is not None:
-            raw = int(max(0, min(value * self.device.mul, self.device.max_level)))
-            await self.write(self.I2C_IDX_BL, raw)
+    async def _set_raw(self, raw: int) -> int:
+        await self.write(self.I2C_IDX_BL, raw)
+        # reading it back takes long, and monitors may still have the old value
+        return raw

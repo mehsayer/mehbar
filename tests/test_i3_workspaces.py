@@ -87,3 +87,146 @@ def test_buttons_are_reused(make_res_mgr, monkeypatch):
     (click,) = second.observe_controllers()
     click.emit("pressed", 1, 0, 0)
     assert calls == [(widget.switch_to, "49")]
+
+
+@pytest.fixture
+def widget(new_widget):
+    def _new(options=""):
+        return new_widget("i3_workspaces", options)
+
+    return _new
+
+
+def _state(num, **kwargs):
+    from mehbar._widgets.i3_workspaces import WorkspaceState
+
+    return WorkspaceState(str(num), num, str(num), **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ('always_show = "1"', "'always_show' must be a list"),
+        ('max_workspaces = "5"', "'max_workspaces' must be a number"),
+        # reported when the bar starts, not once there is a workspace
+        ('label = "{"', "invalid format"),
+        ("scroll_width = 'a'", "'scroll_width' must be a number"),
+    ],
+)
+def test_invalid_options(widget, options, message):
+    from mehbar.exceptions import BarConfigError
+
+    with pytest.raises(BarConfigError, match=message):
+        widget(options)
+
+
+def test_button_states(widget):
+    ws = widget(
+        'ramp = ["empty", "normal", "focused", "urgent"]\nlabel = "{ramp} {num}"'
+    )
+    states = (
+        _state(1, exists=False),
+        _state(2, visible=True),
+        _state(3, focused=True),
+        _state(4, urgent=True, previous=True),
+    )
+    ws._apply_states(states)
+
+    buttons = ws._buttons.values()
+    labels = [button.label.get_label() for button in buttons]
+    assert labels == ["empty 1", "normal 2", "focused 3", "urgent 4"]
+    names = ("empty", "visible", "focused", "urgent", "previous")
+    classes = [[n for n in names if button.has_css_class(n)] for button in buttons]
+    assert classes == [["empty"], ["visible"], ["focused"], ["urgent", "previous"]]
+
+
+def test_buttons_are_reordered(widget):
+    ws = widget()
+    ws._apply_states((_state(1), _state(2), _state(3)))
+    ws._apply_states((_state(3), _state(1)))
+
+    names, child = [], ws.box.get_first_child()
+    while child is not None:
+        names.append(child.get_name())
+        child = child.get_next_sibling()
+    assert names == ["3", "1"]
+
+
+def test_focused_button_is_scrolled_to(widget):
+    ws = widget("scroll_width = 50")
+    scrolled = []
+    ws.viewport = SimpleNamespace(scroll_to=lambda child, _info: scrolled.append(child))
+    ws._apply_states((_state(1), _state(2, focused=True)))
+    assert scrolled == [ws._buttons["2"]]
+
+
+def test_shown_workspaces_without_windows(make_res_mgr):
+    options = 'always_show = ["1", "2: web", "mail"]\nrewrite = {"mail" = "M"}'
+    workspaces = [_workspace(1, focused=True), _workspace(5)]
+    assert _shown(make_res_mgr, workspaces, options) == ["1", "2: web", "5", "mail"]
+
+
+def test_too_many_workspaces_are_reported_once(widget, caplog):
+    ws = widget("max_workspaces = 1")
+    ws._i3_conn = _Connection([_workspace(n) for n in range(3)])
+
+    async def _refresh():
+        await ws._refresh()
+        await ws._refresh()
+
+    anyio.run(_refresh)
+    assert caplog.text.count("showing only 1 workspaces") == 1
+
+
+def test_outdated_replies_are_ignored(widget):
+    ws = widget()
+    submitted = []
+    ws._updater.submit = submitted.append
+    waiting = anyio.Event()
+
+    class _Slow(_Connection):
+        async def get_workspaces(self):
+            reply, self.workspaces = self.workspaces, [_workspace(2)]
+            if reply[0].num == 1:
+                await waiting.wait()
+            return reply
+
+    async def _main():
+        ws._i3_conn = _Slow([_workspace(1)])
+        async with anyio.create_task_group() as grp:
+            grp.start_soon(ws._refresh)
+            await anyio.wait_all_tasks_blocked()
+            await ws._refresh()
+            waiting.set()
+
+    anyio.run(_main)
+    assert [[state.name for state in states] for states in submitted] == [["2"]]
+
+
+def test_switching(widget):
+    ws = widget()
+    commands = []
+
+    async def _command(command):
+        commands.append(command)
+
+    async def _get():
+        return SimpleNamespace(command=_command), None
+
+    ws.res_mgr.get_i3_connection_async = _get
+    anyio.run(ws.switch_to, 'a "b" \\c')
+    assert commands == ['workspace "a \\"b\\" \\\\c"']
+
+
+def test_command_replaces_switching(widget):
+    ws = widget('onclick = ["true"]\nonscroll = ["true", "true"]\nscroll_width = 50')
+    ws._apply_states((_state(1),))
+    (button,) = ws._buttons.values()
+    # the click is for the widget
+    assert not list(button.observe_controllers())
+
+    # its other buttons do not matter
+    ws = widget('onclick = ["", "", "true"]')
+    ws._apply_states((_state(1),))
+    (button,) = ws._buttons.values()
+    assert len(list(button.observe_controllers())) == 1

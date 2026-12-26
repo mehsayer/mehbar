@@ -1,5 +1,10 @@
 import http.client
+import io
+import json
 import urllib.error
+import urllib.parse
+import urllib.request
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,10 +13,13 @@ from mehbar._widgets._weather import (
     MetNorway,
     OpenMeteo,
     OpenWeatherMap,
+    Provider,
     Units,
     Weather,
+    WeatherCache,
     apparent_temperature,
     compass,
+    geocode,
 )
 
 METRIC, IMPERIAL = Units(False), Units(True)
@@ -145,7 +153,7 @@ def test_weather_widget_options(make_res_mgr):
         _make('location = "Berlin"\nprovider = "openweathermap"')
     with pytest.raises(BarConfigError, match="location"):
         _make("")
-    with pytest.raises(BarConfigError, match="unknown label fields"):
+    with pytest.raises(BarConfigError, match="unknown fields: 'pressure'"):
         _make('location = "Berlin"\nlabel = "{pressure}"')
 
 
@@ -289,3 +297,217 @@ def test_failing_provider_is_not_asked_at_once(failing_widget, error):
 
     anyio.run(widget._update)
     assert len(requests) == 1
+
+
+# Requests
+
+
+class _Response(io.BytesIO):
+    pass
+
+
+@pytest.fixture
+def web(monkeypatch):
+    """Replies to requests: `web.replies` are values or errors, one after
+    another, `web.requests` are the addresses and parameters."""
+    web = SimpleNamespace(replies=[], requests=[])
+
+    def _urlopen(request, timeout):
+        assert timeout and request.get_header("User-agent")
+        url, _, query = request.full_url.partition("?")
+        web.requests.append((url, dict(urllib.parse.parse_qsl(query))))
+        reply = web.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return _Response(json.dumps(reply).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    return web
+
+
+OPEN_METEO_REPLY = {"current": {"weather_code": 0, "temperature_2m": 20.4}}
+
+
+@pytest.mark.parametrize(
+    ("units", "temperature", "speed"),
+    [(METRIC, "celsius", "kmh"), (IMPERIAL, "fahrenheit", "mph")],
+)
+def test_open_meteo_request(web, units, temperature, speed):
+    web.replies.append(OPEN_METEO_REPLY)
+    weather = OpenMeteo(units).fetch(1.5, -2.5)
+
+    # the rest is optional
+    assert weather == Weather(Condition.CLEAR, True, 20.4)
+    ((url, params),) = web.requests
+    assert url == OpenMeteo.URL
+    assert (params["latitude"], params["longitude"]) == ("1.5", "-2.5")
+    assert params["temperature_unit"] == temperature
+    assert params["wind_speed_unit"] == speed
+
+
+def test_met_norway_request(web):
+    details = {"air_temperature": 5}
+    data = {"instant": {"details": details}}
+    web.replies.append({"properties": {"timeseries": [{"data": data}]}})
+    weather = MetNorway(METRIC).fetch(1.23456789, 2)
+
+    assert weather == Weather(Condition.CLOUDY, True, 5)
+    # as it asks for
+    assert web.requests == [(MetNorway.URL, {"lat": "1.2346", "lon": "2"})]
+
+
+@pytest.mark.parametrize(
+    ("units", "name"), [(METRIC, "metric"), (IMPERIAL, "imperial")]
+)
+def test_openweathermap_request(web, units, name):
+    web.replies.append({"main": {"temp": 5}, "weather": [{"id": 800}]})
+    weather = OpenWeatherMap(units, "key").fetch(1, 2)
+    assert weather == Weather(Condition.CLEAR, True, 5)
+    ((_, params),) = web.requests
+    assert params == {"lat": "1", "lon": "2", "appid": "key", "units": name}
+
+
+def test_geocoding(web):
+    place = {"latitude": 1.5, "longitude": 2.5, "name": "Town", "country_code": "XY"}
+    web.replies.extend([{"results": [place]}, {}])
+    assert geocode("town") == (1.5, 2.5, "Town, XY")
+    assert web.requests[0][1] == {"name": "town", "count": "1"}
+
+    with pytest.raises(LookupError, match="'nowhere' not found"):
+        geocode("nowhere")
+
+
+def test_providers_are_abstract():
+    provider = Provider(METRIC)
+    with pytest.raises(NotImplementedError):
+        provider.fetch(1, 2)
+    with pytest.raises(NotImplementedError):
+        provider.parse({})
+
+
+def test_condition_texts():
+    assert all(condition.text for condition in Condition)
+
+
+# The cache
+
+
+WEATHER = Weather(Condition.RAIN, False, 5.5, humidity=80)
+
+
+def test_cache(tmp_path):
+    cache = WeatherCache(tmp_path / "new", "a")
+    assert cache.load() is None
+    cache.save(5.0, WEATHER, "Town", (1, 2))
+    assert cache.load() == (5.0, WEATHER, "Town", (1, 2))
+    # of another location
+    assert WeatherCache(tmp_path / "new", "b").load() is None
+
+    for broken in ("{", "[]", "{}", '{"coords": [1, 2], "weather": {"condition": 99}}'):
+        cache.path.write_text(broken)
+        assert cache.load() is None
+
+
+def test_cache_that_cannot_be_written(tmp_path, caplog):
+    caplog.set_level("DEBUG")
+    (tmp_path / "file").touch()
+    WeatherCache(tmp_path / "file", "a").save(5.0, WEATHER, "Town", None)
+    assert "cannot save the weather" in caplog.text
+
+
+# The widget
+
+
+@pytest.fixture
+def make_weather(new_widget, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+    def _make(options):
+        return new_widget("weather", f'label = "{{temp}} {{location}}"\n{options}')
+
+    return _make
+
+
+@pytest.mark.display
+def test_weather_of_a_place(make_weather, web):
+    import anyio
+
+    place = {"latitude": 1.5, "longitude": 2.5, "name": "Town"}
+    web.replies.extend([{"results": [place]}, OPEN_METEO_REPLY])
+    widget = make_weather('location = "town"')
+    # until the weather is known
+    assert not widget._available
+
+    anyio.run(widget.run)
+    assert widget._available and len(web.requests) == 2
+    fields = widget._fields
+    assert (fields["temp"], fields["location"]) == (20, "Town")
+    assert (fields["condition"], fields["temp_unit"]) == ("Clear", "°C")
+    assert fields["humidity"] is None and fields["wind_direction"] is None
+
+    # restarted: neither the place nor the weather is requested again
+    restarted = make_weather('location = "town"')
+    anyio.run(restarted.run)
+    assert restarted._fields == fields and len(web.requests) == 2
+
+
+@pytest.mark.display
+def test_night_weather(make_weather, monkeypatch):
+    widget = make_weather("latitude = 1\nlongitude = 2")
+    levels = []
+    monkeypatch.setattr(
+        widget, "set_new_content_i", lambda lvl, **_: levels.append(lvl)
+    )
+    widget._show(WEATHER)
+    assert levels == [Condition.RAIN + len(Condition)]
+
+
+@pytest.mark.display
+def test_weather_ramp(make_weather):
+    def _indexes(count):
+        ramp = [str(idx) for idx in range(count)]
+        widget = make_weather(f"latitude = 1\nlongitude = 2\nramp = {ramp}")
+        night = len(Condition)
+        return [widget.ramp_index(lvl) for lvl in (-1, 0, 1, night, night + 1)]
+
+    day = len(Condition)
+    assert _indexes(0) == [None] * 5
+    assert _indexes(day) == [None, 0, 1, 0, 1]
+    assert _indexes(2 * day) == [None, 0, 1, day, day + 1]
+
+
+@pytest.mark.display
+@pytest.mark.parametrize("code", [401, 403])
+def test_rejected_key_disables_the_widget(make_weather, web, code):
+    import anyio
+
+    from mehbar.exceptions import BarConfigError
+
+    web.replies.append(urllib.error.HTTPError("", code, "Unauthorized", None, None))
+    widget = make_weather(
+        'latitude = 1\nlongitude = 2\nprovider = "openweathermap"\napi_key = "key"'
+    )
+    with pytest.raises(BarConfigError, match="rejected the request") as info:
+        anyio.run(widget.run)
+    assert "key" not in str(info.value)
+
+
+@pytest.mark.display
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ('provider = "none"', "unknown provider 'none', not one of: 'open-meteo'"),
+        ('units = "kelvin"', "'units' must be 'metric' or 'imperial'"),
+        ("location = 5", "'location' must be a place name"),
+        ("latitude = 91\nlongitude = 2", "'latitude' must be a number in -90..90"),
+        ("latitude = 1\nlongitude = 181", "'longitude' must be a number in"),
+        ('latitude = 1\nlongitude = "2"', "'longitude' must be a number"),
+        ("latitude = 1", "'location', or 'latitude' and 'longitude', must be set"),
+        ('provider = "openweathermap"\napi_key = 5', "needs an 'api_key'"),
+    ],
+)
+def test_invalid_weather_options(make_weather, options, message):
+    from mehbar.exceptions import BarConfigError
+
+    with pytest.raises(BarConfigError, match=message):
+        make_weather(options)

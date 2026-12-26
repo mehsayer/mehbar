@@ -14,10 +14,8 @@ class BluetoothStatus(enum.IntEnum):
 @dataclass(frozen=True)
 class BluetoothInfo:
     status: BluetoothStatus
-    device: str | None = None
     name: str | None = None
     alias: str | None = None
-    icon: str | None = None
     battery_percent: int | None = None
     volume_percent: int | None = None
 
@@ -78,10 +76,8 @@ class BluezBackend(DBusFacade):
 
             return BluetoothInfo(
                 BluetoothStatus.CONNECTED,
-                path,
                 dev_props.get("Name"),
                 dev_props.get("Alias"),
-                dev_props.get("Icon"),
                 battery,
                 volume,
             )

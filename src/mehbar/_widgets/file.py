@@ -32,7 +32,7 @@ def read_last_line(
 
         buff = b""
 
-        while end > 0:
+        while True:
             start = max(0, end - chunk_size)
             fhandle.seek(start)
             buff = fhandle.read(end - start) + buff
@@ -47,41 +47,40 @@ def read_last_line(
             if len(tail) > max_len:
                 return tail[-max_len:].decode(errors="replace")
 
-    return None
-
 
 class WidgetFile(JSONInputMixin, WidgetBase):
     """Shows the last line of a file every interval. See `JSONInputMixin` for
-    the format of the line."""
+    the format of the line. The widget is hidden while there is no file, or it
+    cannot be read."""
 
-    UNIQUE = False
-    MAX_FAILURES = 10
     TYPE = "file"
     POLLING = True
 
     def __init__(self, name: str, res_mgr: ResourceManager):
         super().__init__(name, res_mgr)
 
-        if not (path := self.cfg.get("path")):
+        if not (path := self.cfg.get("path")) or not isinstance(path, str):
             raise BarConfigError("'path' must be specified")
 
         self.path = Path(path)
 
     async def run(self):
-        failed_cnt = 0
+        seen = False
 
         while await self.sleep_interval():
             try:
                 line = await anyio.to_thread.run_sync(read_last_line, self.path)
             except OSError as ex:
-                # the file may be (re)created later
-                logging.debug("cannot read from '%s': %s", self.path, ex)
-
-                failed_cnt += 1
-                if failed_cnt >= self.MAX_FAILURES:
+                # the file may be (re)created later, but e.g. a directory, or a
+                # file of another user, is a wrong path
+                if not seen and not isinstance(ex, FileNotFoundError):
                     raise
-            else:
-                failed_cnt = 0
+                if self.set_available_i(False):
+                    logging.warning("widget '%s': %s", self.widget_name, ex)
+                continue
 
-                if line is not None:
-                    self.set_content_from_line_i(line)
+            seen = True
+            self.set_available_i(True)
+
+            if line is not None:
+                self.set_content_from_line_i(line)

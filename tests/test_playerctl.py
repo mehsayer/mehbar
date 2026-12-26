@@ -2,7 +2,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from gi.repository import Gio, GLib
+from gi.repository import Gio, GLib, Gtk
 
 playerctl = pytest.importorskip(
     "mehbar._widgets.playerctl", exc_type=(ImportError, ValueError)
@@ -493,3 +493,281 @@ def test_ticks_only_while_playing(session, make_widget, monkeypatch):
     assert len(ticks) == 1
     widget.fail(ValueError("test"))
     assert not ticks
+
+
+ALL_MODULES = "".join(
+    f'[[start.p.modules]]\ntype = "{name}"\n'
+    for name in (
+        "previous",
+        "seek_back",
+        "shuffle",
+        "play_pause",
+        "seek_forward",
+        "next",
+        "title",
+        "time",
+        "volume",
+    )
+)
+
+
+@pytest.fixture
+def make_player_widget(make_res_mgr, session):
+    def _make(options="", modules=ALL_MODULES):
+        res_mgr = make_res_mgr(f'[start.p]\ntype = "playerctl"\n{options}\n{modules}')
+        return playerctl.WidgetPlayerCtl("p", res_mgr)
+
+    return _make
+
+
+def _buttons(widget):
+    buttons, child = {}, widget.get_first_child()
+    while child is not None:
+        buttons[child.get_name().removeprefix("playerctl-")] = child
+        child = child.get_next_sibling()
+    return buttons
+
+
+def _click(button):
+    for controller in list(button.observe_controllers()):
+        if hasattr(controller, "get_button"):
+            assert controller.get_button() == 1
+            controller.emit("pressed", 1, 0.0, 0.0)
+
+
+@pytest.mark.display
+def test_buttons(session, make_player_widget, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        PlayerDBus,
+        "action",
+        lambda dbus, method, args=None: calls.append(
+            (dbus.svc.rpartition(".")[2], method, args and args.unpack())
+        ),
+    )
+    monkeypatch.setattr(
+        PlayerDBus, "set_shuffle", lambda _dbus, state: calls.append(("shuffle", state))
+    )
+    # commands are for the widget, not for its buttons
+    widget = make_player_widget('seek_offset = 2.5\nonclick = ["true"]')
+    buttons = _buttons(widget)
+
+    def _click_all():
+        for name in ("previous", "seek-back", "shuffle", "play-pause"):
+            _click(buttons[name])
+        for name in ("seek-forward", "next"):
+            _click(buttons[name])
+
+    # no player
+    _click_all()
+    assert not calls
+
+    player = session.add("mpv", Status.PLAYING)
+    session.answer()
+    _click_all()
+    assert calls == [
+        ("mpv", "Previous", None),
+        ("mpv", "Seek", (-2500000,)),
+        ("shuffle", True),
+        ("mpv", "PlayPause", None),
+        ("mpv", "Seek", (2500000,)),
+        ("mpv", "Next", None),
+    ]
+
+    player.handlers["shuffle"](player, True)
+    assert buttons["shuffle"].label.get_label() == "shuffle"
+    player.handlers["shuffle"](player, False)
+    assert buttons["shuffle"].label.get_label() == "no shuffle"
+
+    assert buttons["play-pause"].label.get_label() == "pause"
+    player.set_status(Status.PAUSED)
+    assert buttons["play-pause"].label.get_label() == "play"
+
+    player.handlers["volume"](player, 0.25)
+    assert buttons["volume"].label.get_label() == "25%"
+
+    player.props.position = 7 * 10**6
+    player.handlers["seeked"](player, 7 * 10**6)
+    assert buttons["time"].label.get_label().startswith("0:07/")
+
+
+@pytest.mark.display
+def test_signals_of_other_players_are_ignored(session, make_player_widget):
+    widget = make_player_widget()
+    session.add("mpv", Status.PLAYING)
+    session.answer()
+    other = session.add("other", Status.PAUSED)
+    session.answer()
+
+    other.handlers["shuffle"](other, True)
+    other.handlers["volume"](other, 0.1)
+    other.handlers["seeked"](other, 5)
+    buttons = _buttons(widget)
+    assert buttons["shuffle"].label.get_label() == "no shuffle"
+    assert buttons["volume"].label.get_label() == "50%"
+
+    session.remove("other")
+    assert widget.player is session.players["mpv"]
+
+
+@pytest.mark.display
+def test_player_that_is_gone_while_its_time_is_read(session, make_player_widget):
+    widget = make_player_widget()
+    player = session.add("mpv", Status.PLAYING)
+    session.answer()
+
+    class _Gone:
+        def __getattr__(self, name):
+            if name == "position":
+                raise GLib.Error("gone")
+            return getattr(props, name)
+
+    props, player.props = player.props, _Gone()
+    before = _buttons(widget)["time"].label.get_label()
+    player.handlers["seeked"](player, 5)
+    assert _buttons(widget)["time"].label.get_label() == before
+
+
+@pytest.mark.display
+def test_player_that_cannot_be_created(session, make_player_widget, caplog):
+    widget = make_player_widget()
+
+    def _fail(_name):
+        raise GLib.Error("exited")
+
+    session.Player.new_from_name = _fail
+    session.add("mpv", Status.PLAYING)
+    session.answer()
+    assert widget.player is None
+    assert "player mpv: exited" in caplog.text
+
+
+@pytest.mark.display
+def test_player_that_cannot_be_controlled(session, make_player_widget, caplog):
+    make_player_widget()
+    session.add("tv", Status.PLAYING).props.can_control = False
+    session.answer()
+    assert "player tv cannot be controlled" in caplog.text
+
+    # it appears twice
+    session.handlers["name-appeared"](session, session.props.player_names[0])
+    session.answer()
+    assert len(session.managed) == 1
+
+
+@pytest.mark.display
+def test_widget_is_hidden_without_a_player(session, make_player_widget):
+    widget = make_player_widget("always_show = false")
+    assert not widget.get_visible()
+    player = session.add("mpv", Status.PAUSED)
+    session.answer()
+    assert widget.get_visible()
+    player.set_status(Status.STOPPED)
+    assert not widget.get_visible()
+    assert make_player_widget().get_visible()
+
+
+@pytest.mark.display
+def test_ticker(session, make_player_widget):
+    modules = (
+        '[[start.p.modules]]\ntype = "title"\nticker = true\nscroll_width = 100\n'
+        'label_format = "{title}"\n'
+    )
+    widget = make_player_widget(modules=modules)
+    player = session.add("mpv", Status.PLAYING, title="a long title")
+    session.answer()
+    session.answer()
+
+    # instead of a layout
+    adjustment = widget.h_adj
+    adjustment.configure(0, 0, 125, 1, 1, 100)
+
+    positions = []
+    for _ in range(7):
+        widget._tick()
+        positions.append(adjustment.get_value())
+    # there and back
+    assert positions == [10, 20, 25, 15, 5, 0, 10]
+
+    # a new title is shown from its start
+    player.set_metadata({"xesam:title": "Other"})
+    assert adjustment.get_value() == 0
+
+    # not without a limited width
+    widget = make_player_widget(modules=modules.replace("scroll_width = 100", ""))
+    assert widget.h_adj is None
+    widget._scroll_ticker()
+
+
+@pytest.mark.display
+def test_scroll_command_replaces_scrolling_the_title(make_player_widget):
+    modules = '[[start.p.modules]]\ntype = "title"\nscroll_width = 100\n'
+
+    def _controllers(options):
+        scroller = _buttons(make_player_widget(options, modules))
+        (scroller,) = scroller.values()
+        return [
+            ctrl
+            for ctrl in list(scroller.viewport.observe_controllers())
+            if isinstance(ctrl, Gtk.EventControllerScroll)
+        ]
+
+    assert len(_controllers("")) == 1
+    assert not _controllers('onscroll = ["true", "true"]')
+
+
+@pytest.mark.display
+def test_default_modules(session, make_player_widget, caplog):
+    widget = make_player_widget(modules="")
+    assert len(_buttons(widget)) == len(widget.DEFAULT_MODULES)
+    assert not caplog.records
+
+    make_player_widget(modules='[[start.p.modules]]\ntype = "rewind"')
+    assert "unknown module type 'rewind'" in caplog.text
+
+
+@pytest.mark.display
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ('player_names = "mpv"', "'player_names' must be a list"),
+        ('modules = "title"', "'modules' must be a list of tables"),
+        ('modules = ["title"]', "'modules' must be a list of tables"),
+        ("tick_ms = 'x'", "'tick_ms' must be a number"),
+        ("seek_offset = nan", "'seek_offset' must be a number"),
+        ("always_show = 1", "'always_show' must be true or false"),
+        ("modules = [{type = 'title', ticker = 1}]", "'ticker' must be true or false"),
+        ("modules = [{type = 'time', label_format = '{'}]", "invalid format"),
+        ("modules = [{type = 'title', scroll_width = 'x'}]", "'scroll_width' must"),
+    ],
+)
+def test_invalid_player_options(make_player_widget, options, message):
+    from mehbar.exceptions import BarConfigError
+
+    with pytest.raises(BarConfigError, match=message):
+        make_player_widget(options, "")
+
+
+@pytest.mark.display
+def test_metadata_of_signals(session, make_player_widget):
+    widget = make_player_widget()
+    player = session.add("mpv", Status.PLAYING)
+    session.answer()
+    meta = {"xesam:title": GLib.Variant("s", "From a signal")}
+    player.handlers["metadata"](player, GLib.Variant("a{sv}", meta))
+    label = widget.btn_title.label.get_label()
+    assert label == "Unknown Artist - Unknown Album - From a signal"
+
+
+@pytest.mark.display
+def test_player_that_starts_playing_takes_over(session, make_player_widget):
+    widget = make_player_widget()
+    first = session.add("first", Status.PAUSED)
+    second = session.add("second", Status.STOPPED)
+    session.answer()
+    assert widget.player is first
+
+    second.set_status(Status.PAUSED)
+    assert widget.player is first
+    second.set_status(Status.PLAYING)
+    assert widget.player is second

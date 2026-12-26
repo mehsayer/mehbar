@@ -161,12 +161,14 @@ class _ResourceSource(_ConfigSource):
 
 class ResourceManager:
     MIN_ICON_SIZE = 8
+    MAX_ICON_SIZE = 512
     DEFAULT_ICON_SIZE = 24
     COMMON_RESOURCE_PREFIX = "/org/mehbar/themes"
     BASE_THEME = "_base"
     BASE_RESOURCE_FILE = "_base.gresource"
 
     WIDGET_CFG_SECTIONS = ("start", "center", "end")
+    CFG_SECTIONS = ("bar", *WIDGET_CFG_SECTIONS, "preload-icons")
     COLOR_SCHEMES = ("light", "dark")
     DEFAULT_COLOR_SCHEME = "dark"
 
@@ -178,7 +180,7 @@ class ResourceManager:
 
     # configuration file extensions and modules to parse them, in order of preference
     CONFIG_PARSERS = (
-        ("toml", ("tomllib", "tomli")),
+        ("toml", ("tomllib",)),
         ("json", ("json",)),
         ("jsonc", ("json5", "pyjson5")),
         ("json5", ("json5", "pyjson5")),
@@ -241,7 +243,17 @@ class ResourceManager:
         self._cfg = self._merge_cfg_layers(layers[0], layers[1:])
         self._widget_cfgs = self._index_widget_cfgs(self._cfg)
 
-        self._pixel_size = self._get_pixel_size()
+        self._pixel_size = int(
+            tools.number_option(
+                self.bar_cfg,
+                "icon_size",
+                self.DEFAULT_ICON_SIZE,
+                self.MIN_ICON_SIZE,
+                self.MAX_ICON_SIZE,
+                clamp=True,
+            )
+        )
+        self._icon_scale = self._get_icon_scale()
         self._preload_icons()
 
     # Configuration
@@ -266,12 +278,12 @@ class ResourceManager:
     def pixel_size(self) -> int:
         return self._pixel_size
 
-    def _get_pixel_size(self) -> int:
-        try:
-            pixel_size = int(self.bar_cfg.get("icon_size", self.DEFAULT_ICON_SIZE))
-        except (TypeError, ValueError) as ex:
-            raise BarConfigError(f"invalid icon size: {ex}") from ex
-        return max(self.MIN_ICON_SIZE, pixel_size)
+    @staticmethod
+    def _get_icon_scale() -> int:
+        """The highest scale of all outputs: icons are loaded once, and scaling
+        them down looks better than scaling them up."""
+        monitors = Gdk.Display.get_default().get_monitors()
+        return max((monitor.get_scale_factor() for monitor in monitors), default=1)
 
     def _load_resources(self):
         assets_dir = Path(str(resources.files("mehbar") / "assets"))
@@ -302,9 +314,9 @@ class ResourceManager:
             theme = user_cfg.get("bar", {}).get("theme")
         if theme is None:
             theme = base_cfg.get("bar", {}).get("theme")
-        if theme == self.BASE_THEME:
-            theme = None
-        return theme
+        if theme is not None and not isinstance(theme, str):
+            raise BarConfigError("'theme' must be the name of a theme")
+        return None if theme in ("", self.BASE_THEME) else theme
 
     def _get_theme_sources(self, theme: str | None) -> list[_ConfigSource]:
         if theme is None:
@@ -382,6 +394,13 @@ class ResourceManager:
             elif not isinstance(cfg, dict):
                 raise BarConfigError(f"'{label}': configuration must be a mapping")
 
+            for sect in self.CFG_SECTIONS:
+                # e.g. a section without options in YAML
+                if (sect_cfg := cfg.get(sect, {})) is None:
+                    del cfg[sect]
+                elif not isinstance(sect_cfg, dict):
+                    raise BarConfigError(f"'{label}': '{sect}' must be a section")
+
             logging.debug("loaded configuration '%s' using '%s'", label, module_name)
             return cfg
 
@@ -433,10 +452,10 @@ class ResourceManager:
         widget_cfgs = {}
 
         for sect in self.WIDGET_CFG_SECTIONS:
-            if not isinstance(sect_cfg := cfg.get(sect, {}), dict):
-                raise BarConfigError(f"section '{sect}' must be a mapping")
-
-            for name, widget_cfg in sect_cfg.items():
+            for name, widget_cfg in cfg.get(sect, {}).items():
+                # e.g. a number in YAML
+                if not isinstance(name, str):
+                    raise BarConfigError(f"widget name {name} must be a string")
                 if not isinstance(widget_cfg, dict):
                     raise BarConfigError(f"widget '{name}' must be a mapping")
                 if name in widget_cfgs:
@@ -543,12 +562,7 @@ class ResourceManager:
     # Icons
 
     def _preload_icons(self):
-        icons = self._cfg.get("preload-icons") or {}
-
-        if not isinstance(icons, dict):
-            raise BarConfigError("section 'preload-icons' must be a mapping")
-
-        for name, url in icons.items():
+        for name, url in self._cfg.get("preload-icons", {}).items():
             self._icons[name] = self._load_icon(name, str(url))
 
     def _get_themed_icon(self, icon_name: str) -> Gdk.Paintable:
@@ -559,19 +573,21 @@ class ResourceManager:
             icon_name,
             None,
             self.pixel_size,
-            1,
+            self._icon_scale,
             Gtk.TextDirection.NONE,
             Gtk.IconLookupFlags.NONE,
         )
 
     def _get_file_icon(self, res_file: Gio.File) -> Gdk.Paintable:
-        return Gtk.IconPaintable.new_for_file(res_file, self.pixel_size, 1)
+        return Gtk.IconPaintable.new_for_file(
+            res_file, self.pixel_size, self._icon_scale
+        )
 
     def _load_icon(self, name: str, url: str) -> Gdk.Paintable | None:
-        url_ = urlsplit(url)
-        path = url_.netloc + url_.path
-
         try:
+            url_ = urlsplit(url)
+            path = url_.netloc + url_.path
+
             match url_.scheme:
                 case "icontheme":
                     return self._get_themed_icon(path)
@@ -594,14 +610,7 @@ class ResourceManager:
         except (OSError, ValueError, GLib.Error) as ex:
             logging.error("failed to load icon '%s': %s", name, ex)
 
-        return self.icon_theme.lookup_icon(
-            "image-missing",
-            None,
-            self.pixel_size,
-            1,
-            Gtk.TextDirection.NONE,
-            Gtk.IconLookupFlags.NONE,
-        )
+        return self._get_themed_icon("image-missing")
 
     def get_paintable(self, name: str) -> Gdk.Paintable | None:
         """Must be called from GTK main thread."""

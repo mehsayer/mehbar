@@ -12,7 +12,6 @@ class WidgetNetworkRate(WidgetBase):
     interfaces. `conv_map` maps unit names to their size in bytes."""
 
     DEFAULT_CONVERSIONS = {"KiB/s": 1024, "MiB/s": 1024**2, "B/s": 1}
-    UNIQUE = False
     TYPE = "network_rate"
     POLLING = True
 
@@ -22,7 +21,8 @@ class WidgetNetworkRate(WidgetBase):
         conv_map = self.cfg.get("conv_map") or self.DEFAULT_CONVERSIONS
 
         if not isinstance(conv_map, dict) or not all(
-            isinstance(div, (int, float)) and div > 0 for div in conv_map.values()
+            isinstance(div, (int, float)) and 0 < div < float("inf")
+            for div in conv_map.values()
         ):
             raise BarConfigError("'conv_map' must map unit names to positive numbers")
 

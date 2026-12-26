@@ -13,6 +13,7 @@ from gi.repository import GLib  # type: ignore
 
 from mehbar.exceptions import BarConfigError
 from mehbar.resource_manager import ResourceManager
+from mehbar.tools import read_attr
 from mehbar.widget import WidgetBase
 
 from ._dbus_facade import DBusFacade, DBusUnavailable, is_null_path
@@ -40,13 +41,6 @@ class NetOptions(enum.Flag):
     @classmethod
     def for_name(cls, name: str) -> "NetOptions":
         return cls.__members__.get(name.upper(), cls.NONE)
-
-
-def read_attr(path: Path) -> str | None:
-    try:
-        return path.read_text().strip()
-    except OSError:  # e.g. 'carrier' cannot be read while the link is down
-        return None
 
 
 def _is_wireless(path: Path) -> bool:
@@ -219,7 +213,6 @@ class PolledNetWidget(WidgetBase):
     while there is no interface."""
 
     POLLING = True
-    UNIQUE = False
 
     # backend name -> class, and the D-Bus services that select backends
     BACKEND_MAP: dict[str, type]
@@ -236,8 +229,9 @@ class PolledNetWidget(WidgetBase):
             backends = ", ".join(repr(b) for b in ("auto", *self.BACKEND_MAP))
             raise BarConfigError(f"unknown backend '{backend}', not one of: {backends}")
 
-        self.backend_name = backend
         self.backend: Any = None if backend == "auto" else self.BACKEND_MAP[backend]()
+        self._detected_name: str | None = None
+        self._detect_needed = backend == "auto"
 
         iface = self.cfg.get("iface")
 
@@ -248,9 +242,7 @@ class PolledNetWidget(WidgetBase):
 
         self.qry_options = NetOptions.NONE
 
-        for fld in set(self.label_fields()):
-            if fld not in self.FMT_FIELDS:
-                raise BarConfigError(f"unknown label field: {fld}")
+        for fld in self.used_fields(self.FMT_FIELDS):
             self.qry_options |= NetOptions.for_name(fld)
 
     def detect_iface(self) -> str | None:
@@ -268,14 +260,20 @@ class PolledNetWidget(WidgetBase):
         name = await anyio.to_thread.run_sync(
             detect_backend, self.BACKEND_SERVICES, self.DEFAULT_BACKEND
         )
-        logging.debug("widget '%s': using backend '%s'", self.widget_name, name)
-        self.backend = self.BACKEND_MAP[name]()
+
+        if name != self._detected_name:
+            logging.debug("widget '%s': using backend '%s'", self.widget_name, name)
+            self._detected_name = name
+            self.backend = self.BACKEND_MAP[name]()
+
+        # the service may start after the bar
+        self._detect_needed = name == self.DEFAULT_BACKEND
 
     async def run(self):
         last_info = None
 
         while await self.sleep_interval():
-            if self.backend is None:
+            if self._detect_needed:
                 await self._detect_backend()
 
             # e.g. a USB adapter may be plugged in later
@@ -290,6 +288,8 @@ class PolledNetWidget(WidgetBase):
             except DBusUnavailable:
                 # e.g. the interface is removed, or the service is restarting
                 info = self.empty_info(iface)
+                # or another one is started instead
+                self._detect_needed = self._detected_name is not None
 
             self.set_available_i(True)
 

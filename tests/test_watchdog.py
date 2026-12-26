@@ -1,10 +1,12 @@
 import logging
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from gi.repository import Gtk
 
+from mehbar import watchdog as watchdog_module
 from mehbar.resource_manager import EventLoopBridge
 from mehbar.watchdog import FrameWatchdog, LoopWatchdog, SurfaceCommitter
 
@@ -235,3 +237,69 @@ def test_answering_event_loop_is_not_reported(caplog):
         time.sleep(0.001)
 
     assert not caplog.records
+
+
+# Timers
+
+
+@pytest.fixture
+def timers(monkeypatch):
+    """Active timers: ID -> (delay, function)."""
+    timers = {}
+
+    def _add(delay, func):
+        timers[max(timers, default=0) + 1] = (delay, func)
+        return max(timers)
+
+    monkeypatch.setattr(watchdog_module.GLib, "timeout_add_seconds", _add)
+    monkeypatch.setattr(watchdog_module.GLib, "source_remove", timers.pop)
+    return timers
+
+
+def test_frames_are_checked_step_by_step(timers):
+    window = _Window()
+    watchdog = FrameWatchdog(window, window.commit, lambda: None)
+    delays = []
+
+    def _fire():
+        ((source, (delay, func)),) = timers.items()
+        delays.append(delay)
+        del timers[source]
+        # a new timer is set each time
+        assert not func()
+
+    watchdog.start()
+    _fire()
+    _fire()  # nothing was drawn: asks for a frame
+    _fire()
+    assert delays == [30, 30, 2] and list(timers.values())[0][0] == 30
+
+    watchdog.stop()
+    assert not timers
+    watchdog.stop()
+
+
+def test_window_without_a_surface_is_left_alone(watch):
+    window = _Window()
+    check, failures = watch(window)
+    window.get_frame_clock = lambda: None
+    check()
+    window.get_mapped = lambda: False
+    check()
+    assert not failures and not window.commits
+
+
+def test_loop_watchdog_timer(timers):
+    watchdog = LoopWatchdog(EventLoopBridge(), threading.current_thread())
+    watchdog.start()
+    ((delay, check),) = timers.values()
+    # it is kept
+    assert delay == 30 and check()
+    watchdog.stop()
+    assert not timers
+    watchdog.stop()
+
+
+def test_window_that_is_not_realized_is_not_committed():
+    committer = SurfaceCommitter.__new__(SurfaceCommitter)
+    committer.commit(SimpleNamespace(get_surface=lambda: None))

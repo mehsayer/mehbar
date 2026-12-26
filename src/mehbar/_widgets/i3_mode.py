@@ -1,6 +1,7 @@
 from i3ipc import Event, ModeEvent
 
 from mehbar.resource_manager import ResourceManager
+from mehbar.tools import bool_option
 from mehbar.widget import RewriteMixin, WidgetBase
 
 from ._i3 import I3Connection, I3WidgetMixin
@@ -16,7 +17,7 @@ class WidgetI3Mode(I3WidgetMixin, RewriteMixin, WidgetBase):
     def __init__(self, name: str, res_mgr: ResourceManager):
         super().__init__(name, res_mgr)
 
-        self.always_show = self.cfg.get("always_show", True)
+        self.always_show = bool_option(self.cfg, "always_show", True)
 
     def _show_mode(self, mode: str):
         self.set_new_content_i(mode=self.rewrite(mode))

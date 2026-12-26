@@ -5,9 +5,39 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from gi.repository import Gio
 
 ROOT = Path(__file__).resolve().parent.parent
 THEMES = ["_base", "tokyo-night"]
+
+
+def _files(resource, path):
+    for name in resource.enumerate_children(path, Gio.ResourceLookupFlags.NONE):
+        if name.endswith("/"):
+            yield from _files(resource, f"{path}/{name[:-1]}")
+        else:
+            yield f"{path}/{name}"
+
+
+@pytest.mark.parametrize("theme", THEMES)
+def test_bundle_has_the_files(theme):
+    """Without the compiler, which few have installed."""
+    prefix = f"/org/mehbar/themes/{theme}"
+    path = ROOT / "src" / "mehbar" / "assets" / f"{theme}.gresource"
+    resource = Gio.Resource.load(str(path))
+    packaged = {
+        name.removeprefix(prefix + "/"): resource.lookup_data(
+            name, Gio.ResourceLookupFlags.NONE
+        ).get_data()
+        for name in _files(resource, prefix)
+    }
+
+    source = ROOT / "examples" / theme
+    assert packaged == {
+        str(path.relative_to(source)): path.read_bytes()
+        for path in source.rglob("*")
+        if path.is_file()
+    }
 
 
 @pytest.mark.skipif(

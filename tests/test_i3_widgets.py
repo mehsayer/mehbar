@@ -332,3 +332,134 @@ def test_renamed_workspace_stays_the_previous_one(run_widget):
         assert _previous() == ["www"]
 
     run_widget(_Widget, sway, _scenario)
+
+
+# Connections
+
+
+@pytest.fixture
+def window_widget(new_widget, monkeypatch):
+    """A window title widget and what it shows. `connect(reply, ...)` sets the
+    replies of attempts to connect: connections or errors."""
+    from mehbar._widgets.i3_window import WidgetI3Window
+
+    monkeypatch.setattr(WidgetI3Window, "I3_RECONNECT_DELAY", 0)
+    widget = new_widget("i3_window", 'label = "{title}"')
+    widget.titles, widget.lost, widget.dropped = [], [], []
+    widget.set_new_content_i = lambda *_, **fields: widget.titles.append(
+        fields["title"]
+    )
+
+    def _connect(*replies):
+        replies = list(replies)
+
+        async def _get():
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            widget.lost.append(anyio.Event())
+            return reply, widget.lost[-1]
+
+        widget.res_mgr.get_i3_connection_async = _get
+
+    def _drop(conn, _reason=None):
+        widget.dropped.append(conn)
+        widget.lost[-1].set()
+
+    widget.res_mgr.drop_i3_connection = _drop
+    widget.connect_to = _connect
+    return widget
+
+
+def test_widget_reconnects(window_widget):
+    first = _Sway(GET_TREE=_tree(_con("first", focused=True)))
+    second = _Sway(GET_TREE=_tree(_con("second", focused=True)))
+    # while i3 restarts
+    window_widget.connect_to(first, ConnectionRefusedError(), second)
+
+    async def _main():
+        async with anyio.create_task_group() as grp:
+            grp.start_soon(window_widget.run)
+            await anyio.wait_all_tasks_blocked()
+            assert window_widget.titles == ["first"]
+
+            window_widget.lost[0].set()
+            with anyio.fail_after(5):
+                while len(window_widget.titles) < 2:
+                    await anyio.sleep(0)
+            await anyio.wait_all_tasks_blocked()
+
+            # handlers of the first one are gone
+            await first.emit("window", change="focus", container=_con("old"))
+            assert window_widget.titles == ["first", "second"]
+            await second.emit("window", change="focus", container=_con("new"))
+            assert window_widget.titles[-1] == "new"
+            grp.cancel_scope.cancel()
+
+    anyio.run(_main)
+
+
+def test_connection_that_breaks_during_a_request(window_widget):
+    broken = _Sway()
+
+    async def _fail(*_):
+        raise ConnectionError("sway did not reply")
+
+    broken._message = _fail
+    good = _Sway(GET_TREE=_tree(_con("good", focused=True)))
+    window_widget.connect_to(broken, good, good)
+
+    async def _main():
+        async with anyio.create_task_group() as grp:
+            grp.start_soon(window_widget.run)
+            with anyio.fail_after(5):
+                while not window_widget.titles:
+                    await anyio.sleep(0)
+            await anyio.wait_all_tasks_blocked()
+            assert window_widget.dropped == [broken]
+
+            # in a handler of an event
+            message = good._message
+
+            async def _fail_once(*_):
+                good._message = message
+                raise ConnectionError("sway did not reply")
+
+            good._message = _fail_once
+            await good.emit("window", change="close", container=_con("x"))
+            assert window_widget.dropped == [broken, good]
+            assert window_widget.titles == ["good", "good"]
+            grp.cancel_scope.cancel()
+
+    anyio.run(_main)
+
+
+def test_failing_handler_disables_the_widget(window_widget):
+    sway = _Sway(GET_TREE=_tree(_con("first", focused=True)))
+    window_widget.connect_to(sway)
+    window_widget.set_new_content_i = lambda *_, **fields: fields["title"].index("f")
+
+    async def _emit():
+        await anyio.wait_all_tasks_blocked()
+        await sway.emit("window", change="focus", container=_con("bad"))
+
+    async def _main():
+        async with anyio.create_task_group() as grp:
+            grp.start_soon(_emit)
+            await window_widget.run()
+
+    with pytest.raises(ExceptionGroup) as info:
+        anyio.run(_main)
+    assert info.group_contains(ValueError, match="substring not found")
+
+
+def test_widget_without_i3(window_widget, caplog):
+    caplog.set_level("INFO")
+    window_widget.connect_to(FileNotFoundError())
+    anyio.run(window_widget.run)
+    assert not window_widget._available
+    assert "i3/sway is not running" in caplog.text
+
+    window_widget.connect_to(PermissionError("denied"))
+    with pytest.raises(PermissionError):
+        anyio.run(window_widget.run)

@@ -19,7 +19,17 @@ from gi.repository import Gdk, GLib, Gtk, Pango  # type: ignore
 from .actions import ActionInterface, CallableAction, ExecAction
 from .exceptions import BarConfigError
 from .resource_manager import EventLoopBridge, ResourceManager
-from .tools import OptionalFormatter, describe_exception, next_prime, split_format
+from .tools import (
+    OptionalFormatter,
+    bool_option,
+    check_format,
+    describe_exception,
+    next_boundary,
+    next_prime,
+    number_option,
+    split_format,
+    valid_text,
+)
 
 
 class IconPosition(Enum):
@@ -38,7 +48,8 @@ NO_ICON = "!none"
 class WidgetContent:
     # a bracketed list of `;`-terminated fields, each starting with a known key
     RE_SPEC = re.compile(r"\[\s*((?:(?:icon|classes|tooltip)\s*[=:][^;\]]*;\s*)+)\]")
-    RE_ICON = re.compile(r"icon\s*=\s*([\w!:/.\-]+)\s*([<>]?)")
+    # quotes and braces are likely mistakes, neither is allowed there
+    RE_ICON = re.compile(r"icon\s*=\s*([^\s<>{}\"']+)\s*([<>]?)")
     RE_CLASSES = re.compile(r"classes\s*(?:=\s*(?P<widget>.*)|:\s*(?P<parts>.*))")
     RE_CLASSES_PART = re.compile(r"(widget|icon|label)\s*=\s*(.*)")
     RE_CLASS_NAME = re.compile(r"-?[A-Za-z_][\w\-]*|!none")
@@ -180,8 +191,11 @@ class WidgetContent:
 
 
 def spread_index(level: float, max_level: float, count: int) -> int:
-    """Maps `level` in 0..`max_level` to one of `count` equal ranges."""
-    return int(min(max(level, 0), max_level - 1) / (max_level / count))
+    """Maps `level` in 0..`max_level` to one of `count` equal ranges, the
+    last one includes `max_level`."""
+    if level >= max_level:
+        return count - 1
+    return min(int(max(level, 0) * count / max_level), count - 1)
 
 
 class RequestQueue:
@@ -268,10 +282,20 @@ class RewriteMixin:
         if not isinstance(rules, dict):
             raise BarConfigError("'rewrite' must be a mapping")
 
-        try:
-            self._rewrite_rules = [(re.compile(p), r) for p, r in rules.items()]
-        except re.error as ex:
-            raise BarConfigError(f"invalid rewrite pattern: {ex}") from ex
+        self._rewrite_rules: list[tuple[re.Pattern, str]] = []
+
+        for expr, repl in rules.items():
+            if not isinstance(expr, str) or not isinstance(repl, str):
+                raise BarConfigError("'rewrite' must map strings to strings")
+
+            try:
+                pattern = re.compile(expr)
+                # checks the replacement too, e.g. for unknown groups
+                pattern.sub(repl, "")
+            except (re.error, IndexError) as ex:
+                raise BarConfigError(f"'rewrite' of '{expr}': {ex}") from ex
+
+            self._rewrite_rules.append((pattern, repl))
 
         self.rewrite = lru_cache(maxsize=64)(self._rewrite)
 
@@ -279,12 +303,8 @@ class RewriteMixin:
         if text is not None:
             for pattern, repl in self._rewrite_rules:
                 if pattern.match(text) is not None:
-                    try:
-                        # the first occurrence is the match at the start
-                        return pattern.sub(repl, text, count=1)
-                    except re.error as ex:
-                        logging.error("cannot rewrite '%s': %s", text, ex)
-                        break
+                    # the first occurrence is the match at the start
+                    return pattern.sub(repl, text, count=1)
         return text
 
 
@@ -302,7 +322,8 @@ class JSONInputMixin:
         if line.startswith("{"):
             try:
                 values = json.loads(line)
-            except json.JSONDecodeError as ex:
+            except (ValueError, RecursionError) as ex:
+                # also numbers that are too long, and too many levels
                 logging.warning("failed to parse JSON input: %s", ex)
 
         if not isinstance(values, dict):
@@ -323,12 +344,22 @@ class JSONInputMixin:
 class HorizontalScroller(Gtk.ScrolledWindow):
     """Shows `child` in at most `width` pixels, scrolled by the mouse wheel
     at `speed` pixels per step, or in its full width if `width` is 0.
-    `guard` wraps the scroll handler, see `BarWidget.guard()`."""
+    `guard` wraps the scroll handler, see `BarWidget.guard()`. The mouse wheel
+    is left to the `onscroll` commands of the widget if `wheel` is not set."""
 
+    DEFAULT_SPEED = 10
     MIN_SPEED = 1
     MAX_SPEED = 100
+    MAX_WIDTH = 10000
 
-    def __init__(self, child: Gtk.Widget, width: int, speed: float, guard: Callable):
+    def __init__(
+        self,
+        child: Gtk.Widget,
+        width: int,
+        speed: float,
+        guard: Callable,
+        wheel: bool = True,
+    ):
         super().__init__()
 
         self.set_propagate_natural_height(True)
@@ -343,15 +374,20 @@ class HorizontalScroller(Gtk.ScrolledWindow):
             self.set_child(child)
             return
 
-        speed = max(self.MIN_SPEED, min(speed, self.MAX_SPEED))
-
         self.set_min_content_width(width)
         self.set_size_request(width, -1)
         self.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
 
         self.viewport = Gtk.Viewport.new()
         self.viewport.set_child(child)
+        # long labels are not ellipsized, see `WidgetBase._set_label()`
+        self.viewport.set_hscroll_policy(Gtk.ScrollablePolicy.NATURAL)
         self.viewport.set_scroll_to_focus(False)
+
+        self.set_child(self.viewport)
+
+        if not wheel:
+            return
 
         h_adj = self.get_hadjustment()
 
@@ -364,7 +400,26 @@ class HorizontalScroller(Gtk.ScrolledWindow):
         )
         scroll_ctrl.connect("scroll", guard(_scroll))
         self.viewport.add_controller(scroll_ctrl)
-        self.set_child(self.viewport)
+
+    @classmethod
+    def from_options(
+        cls,
+        child: Gtk.Widget,
+        cfg: dict[str, Any],
+        guard: Callable,
+        wheel: bool = True,
+    ) -> HorizontalScroller:
+        """Uses the `scroll_width` and `scroll_speed` options."""
+        width = number_option(cfg, "scroll_width", 0, 0, cls.MAX_WIDTH, clamp=True)
+        speed = number_option(
+            cfg,
+            "scroll_speed",
+            cls.DEFAULT_SPEED,
+            cls.MIN_SPEED,
+            cls.MAX_SPEED,
+            clamp=True,
+        )
+        return cls(child, int(width), speed, guard, wheel)
 
 
 class BarWidget(Gtk.Box):
@@ -376,7 +431,8 @@ class BarWidget(Gtk.Box):
     """
 
     TYPE: str
-    UNIQUE = True
+    # there may be only one widget of the type
+    UNIQUE = False
     STATIC = False
     # spread wake-ups of widgets over time, see `ResourceManager.relax_interval()`
     RELAX_INTERVAL = True
@@ -384,6 +440,8 @@ class BarWidget(Gtk.Box):
     ALIGN_INTERVAL = False
     # updated only every interval, a warning is logged if it is not set
     POLLING = False
+    # seconds, a year
+    MAX_INTERVAL = 365 * 86400
     # steps of sleeps of aligned widgets, see `sleep_interval()`
     MIN_ALIGNED_STEP = 1.0
     MAX_ALIGNED_STEP = 15.0
@@ -408,21 +466,16 @@ class BarWidget(Gtk.Box):
 
         self.cfg = res_mgr.get_cfg_for_name(name) if cfg is None else cfg
 
-        interval = self.cfg.get("interval", 0)
-
-        if not isinstance(interval, (int, float)) or interval < 0:
-            raise BarConfigError("'interval' must be a non-negative number")
-
+        interval = number_option(self.cfg, "interval", 0, 0, self.MAX_INTERVAL)
+        relax = bool_option(self.cfg, "relax_interval", True) and self.RELAX_INTERVAL
         phase = 0.0
 
         if interval > 0:
-            if self.RELAX_INTERVAL and self.cfg.get("relax_interval", True):
+            if relax:
                 interval, phase = res_mgr.relax_interval(interval)
-
-            if self.ALIGN_INTERVAL:
-                self._period = float(interval)
-            else:
                 self._period = next_prime(int(interval * 1000)) / 1000
+            else:
+                self._period = max(float(interval), 0.001)
         else:
             self._period = 0.0
 
@@ -440,6 +493,9 @@ class BarWidget(Gtk.Box):
         self.cancel_scope: anyio.CancelScope | None = None
         # GTK main thread only
         self.has_primary_click = False
+        # commands of the configuration replace what the widget does itself
+        self.command_buttons: set[int] = set()
+        self.has_scroll_command = False
         # event loop thread only
         self._available = True
         # GTK main thread only
@@ -455,6 +511,8 @@ class BarWidget(Gtk.Box):
                     self.onclick_exec(button, cmdline, f"'onclick' {button}")
 
         if (onscroll := self.cfg.get("onscroll")) is not None:
+            self.has_scroll_command = True
+
             if not isinstance(onscroll, list) or len(onscroll) != 2:
                 raise BarConfigError("'onscroll' must be a list of two commands")
             self.onscroll_exec(*onscroll)
@@ -474,7 +532,7 @@ class BarWidget(Gtk.Box):
 
         if self.ALIGN_INTERVAL:
             # wake up just after the boundary, never before it
-            target = (time.time() // self._period + 1) * self._period + 0.005
+            target = next_boundary(time.time(), self._period) + 0.005
 
             # the event loop clock stops while the system is suspended, the
             # wall clock does not: sleep in steps of a quarter of the period,
@@ -571,30 +629,37 @@ class BarWidget(Gtk.Box):
     def set_visible_i(self, state: bool):
         self.idle_add(self.set_visible, state)
 
-    def set_available_i(self, state: bool):
+    def set_available_i(self, state: bool) -> bool:
         """Hides the widget while its source is temporarily unavailable, e.g.
-        a device is unplugged or a service is restarting. Event loop thread
-        only."""
-        if state != self._available:
-            self._available = state
-            logging.info(
-                "widget '%s' is %s",
-                self.widget_name,
-                "available" if state else "not available, hiding it",
-            )
-            self.set_visible_i(state)
+        a device is unplugged or a service is restarting. Returns whether that
+        has changed. Event loop thread only."""
+        if state == self._available:
+            return False
+
+        self._available = state
+        logging.info(
+            "widget '%s' is %s",
+            self.widget_name,
+            "available" if state else "not available, hiding it",
+        )
+        self.set_visible_i(state)
+        return True
 
     # Input
 
     def _onclick(self, button: int, action: ActionInterface):
-        if button >= 0 and action is not None:
-            if button == Gdk.BUTTON_PRIMARY:
-                self.has_primary_click = True
+        if button == Gdk.BUTTON_PRIMARY:
+            self.has_primary_click = True
 
-            controller = Gtk.GestureClick.new()
-            controller.set_button(button)
-            controller.connect("pressed", self.guard(lambda *_: action.run()))
-            self.add_controller(controller)
+        def _pressed(gesture: Gtk.GestureClick, *_):
+            # the widget around it, if any, does not get the click as well
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            action.run()
+
+        controller = Gtk.GestureClick.new()
+        controller.set_button(button)
+        controller.connect("pressed", self.guard(_pressed))
+        self.add_controller(controller)
 
     def _onscroll(
         self, action_up: ActionInterface | None, action_down: ActionInterface | None
@@ -615,17 +680,22 @@ class BarWidget(Gtk.Box):
             self.add_controller(controller)
 
     def onclick_call(self, button: int, func: Callable, *args, **kwargs):
-        """`func` is called on GTK main thread."""
-        self._onclick(button, CallableAction(func, *args, **kwargs))
+        """`func` is called on GTK main thread, unless there is an `onclick`
+        command for the button."""
+        if button not in self.command_buttons:
+            self._onclick(button, CallableAction(func, *args, **kwargs))
 
     def onclick_exec(
         self, button: int, cmdline: str | list[str], option: str = "command"
     ):
+        self.command_buttons.add(button)
         self._onclick(button, ExecAction(cmdline, option))
 
     def onscroll_call(self, func_up: Callable, func_down: Callable):
-        """Functions are called on GTK main thread."""
-        self._onscroll(CallableAction(func_up), CallableAction(func_down))
+        """Functions are called on GTK main thread, unless there are
+        `onscroll` commands."""
+        if not self.has_scroll_command:
+            self._onscroll(CallableAction(func_up), CallableAction(func_down))
 
     def onscroll_exec(self, cmdline_up: str | list[str], cmdline_down: str | list[str]):
         """An empty command does nothing."""
@@ -640,7 +710,15 @@ class WidgetBase(BarWidget):
     according to the first icon specification found in the label, the ramp
     or `layout_specs`, texts the widget may show otherwise."""
 
-    DFL_RAMP_IDX = 100
+    # the value the last ramp entry is for, unless `max_ramp_level` is set
+    DEFAULT_MAX_RAMP_LEVEL = 100
+    MAX_WIDTH_CHARS = 1000
+    # characters, the rest is cut off
+    MAX_TEXT_LEN = 1000
+    # characters, longer labels give way to other widgets
+    LONG_LABEL_LEN = 100
+    # characters in a line of a tooltip
+    TOOLTIP_WIDTH_CHARS = 100
     # formatted like the label, see `build_tooltip()`
     DEFAULT_TOOLTIP: str | None = None
     TOOLTIP_DELAY_MS = 500
@@ -649,6 +727,9 @@ class WidgetBase(BarWidget):
     # ramp entries are for states, e.g. off, on, connected: the ramp level is
     # the index of the entry
     RAMP_BY_STATE = False
+    # the first ramp entry is for negative ramp levels, e.g. muted or not
+    # connected, the others are spread over the rest
+    RAMP_FIRST_OFF = False
 
     def __init__(
         self,
@@ -680,7 +761,22 @@ class WidgetBase(BarWidget):
         # parsed upfront to report invalid entries on startup
         self._ramp_contents = [WidgetContent.parse(r) for r in self.ramp]
 
-        self.max_ramp_level = self.cfg.get("max_ramp_level", self.DFL_RAMP_IDX)
+        self.max_ramp_level = number_option(
+            self.cfg, "max_ramp_level", self.DEFAULT_MAX_RAMP_LEVEL, 1
+        )
+
+        tooltip = self.cfg.get("tooltip", self.DEFAULT_TOOLTIP)
+
+        if tooltip is not None and not isinstance(tooltip, str):
+            raise BarConfigError("'tooltip' must be a string")
+
+        # an empty string disables the default tooltip
+        self.tooltip_content = WidgetContent.parse(tooltip) if tooltip else None
+
+        self.formatter = OptionalFormatter()
+
+        for format_string in self._format_strings():
+            check_format(format_string)
 
         # format strings of the labels before and after the icon
         self._label_fmt = self.content.label
@@ -720,10 +816,10 @@ class WidgetBase(BarWidget):
 
         self.icon.set_pixel_size(self.res_mgr.pixel_size)
 
-        self.formatter = OptionalFormatter()
-
-        width_chars = self.cfg.get("width_chars", 0)
-        max_width_chars = self.cfg.get("max_width_chars", 0)
+        width_chars, max_width_chars = (
+            int(number_option(self.cfg, opt, 0, 0, self.MAX_WIDTH_CHARS, clamp=True))
+            for opt in ("width_chars", "max_width_chars")
+        )
 
         for label_ in labels:
             label_.set_xalign(0.5)
@@ -737,15 +833,9 @@ class WidgetBase(BarWidget):
                 label_.set_max_width_chars(max_width_chars)
                 label_.set_ellipsize(Pango.EllipsizeMode.END)
 
+        self._has_max_width = max_width_chars > 0
+
         self._updater = IdleUpdater(self.guard(self.apply_content))
-
-        tooltip = self.cfg.get("tooltip", self.DEFAULT_TOOLTIP)
-
-        if tooltip is not None and not isinstance(tooltip, str):
-            raise BarConfigError("'tooltip' must be a string")
-
-        # an empty string disables the default tooltip
-        self.tooltip_content = WidgetContent.parse(tooltip) if tooltip else None
 
         trigger = self.cfg.get(
             "tooltip_trigger", self.res_mgr.bar_cfg.get("tooltip_trigger", "hover")
@@ -809,24 +899,33 @@ class WidgetBase(BarWidget):
 
         return IconPosition.NONE
 
-    @property
-    def max_ramp_level(self) -> int:
-        return self._max_ramp_level
-
-    @max_ramp_level.setter
-    def max_ramp_level(self, value: int | float):
-        if not isinstance(value, (int, float)) or value < 1:
-            raise BarConfigError("'max_ramp_level' must be a number greater than 0")
-        self._max_ramp_level = value
-
-    def label_fields(self) -> list[str]:
-        """Fields used by the label and the tooltip."""
-        fields = self.formatter.get_fields(self.content.label)
+    def _format_strings(self) -> list[str | None]:
+        """The label and all tooltips the widget may show."""
+        contents = (self.content, *self._ramp_contents)
+        tooltips = [content.tooltip_text for content in contents]
 
         if self.tooltip_content is not None:
-            fields += self.formatter.get_fields(self.tooltip_content.label)
+            tooltips.append(self.tooltip_content.label)
 
-        return fields
+        return [self.content.label, *tooltips]
+
+    def used_fields(self, known: Iterable[str]) -> list[str]:
+        """Returns the fields used by the label and the tooltips. Raises
+        `BarConfigError` if any of them is not one of `known`, or `ramp`."""
+        known = set(known)
+        used = {
+            field
+            for format_string in self._format_strings()
+            for field in self.formatter.get_fields(format_string)
+        } - {"ramp"}
+
+        if unknown := used - known:
+            unk_s, exp_s = (", ".join(map(repr, sorted(s))) for s in (unknown, known))
+            raise BarConfigError(
+                f"unknown fields: {unk_s}; expected one or more of: {exp_s}"
+            )
+
+        return sorted(used)
 
     # Tooltips, GTK main thread
 
@@ -896,13 +995,23 @@ class WidgetBase(BarWidget):
     def _show_tooltip(self) -> bool:
         self._tooltip_timer = 0
 
-        # popping up outside of a mapped window crashes GTK
-        if self._popover is not None and self.get_mapped():
+        if self._popover is not None and self._is_on_screen():
             if (content := self.build_tooltip()) is not None:
                 self._popover.set_child(content)
                 self._popover.popup()
 
         return GLib.SOURCE_REMOVE
+
+    def _is_on_screen(self) -> bool:
+        """Popping up outside of a mapped window crashes GTK. The window stays
+        mapped when its output is disabled, but is on no output then: popping
+        up is a protocol error, which ends the process."""
+        if not self.get_mapped() or (native := self.get_native()) is None:
+            return False
+
+        return (
+            self.get_display().get_monitor_at_surface(native.get_surface()) is not None
+        )
 
     def _toggle_popover(self):
         if self._popover is not None and self._popover.get_visible():
@@ -936,8 +1045,11 @@ class WidgetBase(BarWidget):
         for class_name in content.widget_classes or ():
             box.add_css_class(class_name)
 
-        label = Gtk.Label.new(text)
+        label = Gtk.Label.new(valid_text(text[: self.MAX_TEXT_LEN]))
         label.set_xalign(0)
+        label.set_wrap(True)
+        label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        label.set_max_width_chars(self.TOOLTIP_WIDTH_CHARS)
         label.add_css_class("bar-tooltip-label")
 
         for class_name in content.label_classes or ():
@@ -975,13 +1087,21 @@ class WidgetBase(BarWidget):
 
     def ramp_index(self, ramp_level: int) -> int | None:
         """Maps `ramp_level` to an index in `self.ramp`."""
-        if ramp_level < 0 or not self.ramp:
+        if (count := len(self.ramp)) == 0:
+            return None
+
+        if self.RAMP_FIRST_OFF:
+            if ramp_level < 0 or count == 1:
+                return 0
+            return 1 + spread_index(ramp_level, self.max_ramp_level, count - 1)
+
+        if ramp_level < 0:
             return None
 
         if self.RAMP_BY_STATE:
-            return min(ramp_level, len(self.ramp) - 1)
+            return min(ramp_level, count - 1)
 
-        return spread_index(ramp_level, self.max_ramp_level, len(self.ramp))
+        return spread_index(ramp_level, self.max_ramp_level, count)
 
     def get_ramp(self, ramp_level: int = -1) -> WidgetContent | None:
         if (idx := self.ramp_index(ramp_level)) is None:
@@ -1051,10 +1171,6 @@ class WidgetBase(BarWidget):
         thread did not catch up yet, only the latest content is shown."""
         self._updater.submit(content)
 
-    def set_text_i(self, text: str):
-        """Shows `text` as is, it may contain an icon specification."""
-        self.set_content_i(WidgetContent.parse(text))
-
     def _sync_css_classes(self, widget: Gtk.Widget, classes: frozenset[str] | None):
         wanted = frozenset() if classes is None else classes - {"!none"}
         shown = self._shown_classes[widget]
@@ -1065,6 +1181,20 @@ class WidgetBase(BarWidget):
             for class_name in wanted - shown:
                 widget.add_css_class(class_name)
             self._shown_classes[widget] = wanted
+
+    def _set_label(self, label: Gtk.Label, text: str):
+        """The bar is as wide as its widgets need, if necessary wider than the
+        output, and the graphics driver fails if it is very wide. So long
+        texts, e.g. a window title or the output of a script, are ellipsized
+        if there is not enough space for them."""
+        text = valid_text(text[: self.MAX_TEXT_LEN])
+
+        if not self._has_max_width:
+            is_long = len(text) > self.LONG_LABEL_LEN
+            mode = Pango.EllipsizeMode.END if is_long else Pango.EllipsizeMode.NONE
+            label.set_ellipsize(mode)
+
+        label.set_label(text)
 
     def apply_content(self, content: WidgetContent):
         """Updates GTK widgets, must be called from GTK main thread."""
@@ -1084,11 +1214,11 @@ class WidgetBase(BarWidget):
 
         if content.label is not None and content.label != self._shown_label:
             self._shown_label = content.label
-            self.label.set_label(content.label)
+            self._set_label(self.label, content.label)
 
         if self.label_end is not None and content.label_end != self._shown_label_end:
             self._shown_label_end = content.label_end
-            self.label_end.set_label(content.label_end or "")
+            self._set_label(self.label_end, content.label_end or "")
 
         # shown by `build_tooltip()`
         self._shown_tooltip = content.tooltip_text

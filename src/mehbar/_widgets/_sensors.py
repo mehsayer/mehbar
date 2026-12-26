@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -6,16 +6,10 @@ import anyio
 
 from mehbar.exceptions import BarConfigError
 from mehbar.resource_manager import ResourceManager
+from mehbar.tools import number_option, read_attr
 from mehbar.widget import WidgetBase
 
 PATH_SYS = Path("/sys")
-
-
-def _read_text(path: Path) -> str:
-    try:
-        return path.read_text(errors="replace").strip()
-    except OSError:
-        return ""
 
 
 def find_sensors(kind: str) -> dict[str, Path]:
@@ -44,9 +38,9 @@ def find_sensors(kind: str) -> dict[str, Path]:
     sensors: dict[str, Path] = {}
 
     for path, name_path, label_path in found:
-        if not (name := _read_text(name_path)):
+        if not (name := read_attr(name_path)):
             continue
-        if label_path is not None and (label := _read_text(label_path)):
+        if label_path is not None and (label := read_attr(label_path)):
             name = f"{name}/{label}"
 
         unique = name
@@ -88,23 +82,6 @@ class SensorReadings(Mapping[str, int]):
         return sum(1 for _ in self)
 
 
-def check_fields(
-    fields: Iterable[str], expected: Iterable[str], extra: Iterable[str] = ("ramp",)
-) -> list[str]:
-    """Raises `BarConfigError` for unknown fields, returns the expected ones."""
-    expected = set(expected)
-    allowed = expected | set(extra)
-
-    if unknown := set(fields) - allowed:
-        unk_s = ", ".join(sorted(repr(fld) for fld in unknown))
-        exp_s = ", ".join(sorted(repr(fld) for fld in expected))
-        raise BarConfigError(
-            f"unknown fields: {unk_s}; expected one or more of: {exp_s}"
-        )
-
-    return [fld for fld in set(fields) if fld in expected]
-
-
 def get_source_path(source: Any) -> Path | None:
     # TOML does not have a proper 'null' value
     if not isinstance(source, str) or source.lower() in ("", "none", "null"):
@@ -130,7 +107,6 @@ class SensorWidget(WidgetBase):
     or of all sensors if the label has none. The widget is hidden while the
     sensors cannot be read."""
 
-    UNIQUE = False
     POLLING = True
 
     # see `find_sensors()`
@@ -144,24 +120,19 @@ class SensorWidget(WidgetBase):
     def __init__(self, name: str, res_mgr: ResourceManager):
         super().__init__(name, res_mgr)
 
-        max_value = self.cfg.get(self.MAX_OPTION, self.DEFAULT_MAX)
-
-        if not isinstance(max_value, (int, float)):
-            raise BarConfigError(f"'{self.MAX_OPTION}' must be a number")
-
-        self.max_value = max(min(max_value, self.MAX_LIMIT), 1)
+        self.max_value = number_option(
+            self.cfg, self.MAX_OPTION, self.DEFAULT_MAX, 1, self.MAX_LIMIT, clamp=True
+        )
         self.max_ramp_level = self.cfg.get("max_ramp_level", self.max_value)
 
         self.path = get_source_path(self.cfg.get("path"))
 
-        label_fields = self.label_fields()
+        known = [self.VALUE_FIELD]
 
         if self.path is None:
-            expected = [*find_sensors(self.KIND), self.VALUE_FIELD]
-        else:
-            expected = [self.VALUE_FIELD]
+            known += find_sensors(self.KIND)
 
-        self.fields = check_fields(label_fields, expected)
+        self.fields = self.used_fields(known)
 
     def read_path(self, path: Path) -> int:
         """Reads the file of a sensor."""

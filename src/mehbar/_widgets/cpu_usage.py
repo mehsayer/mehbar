@@ -7,6 +7,8 @@ class WidgetCPUUsage(WidgetBase):
     TYPE = "cpu_usage"
     DEFAULT_TOOLTIP = "CPU: {percent}%"
     POLLING = True
+    # `cpu_percent()` measures the time since its previous call, by anyone
+    UNIQUE = True
     # the first measurement takes at least this long
     FIRST_SAMPLE = 0.5
 

@@ -8,8 +8,9 @@ can be styled with CSS themes.
 ## Requirements
 
 - Python 3.14 or later
-- GTK 4 and [gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell), with
-  their GObject introspection data
+- GTK 4.12 or later and
+  [gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell), with their
+  GObject introspection data
 - A compositor supporting the layer shell protocol, e.g. sway, Hyprland or river
 - Optional, per widget:
   - `i3_*` widgets: sway or i3 IPC, and the `i3ipc` package
@@ -84,7 +85,7 @@ height = 32
 width = 0               # more than 256 for a fixed, centered width
 gaps = [8, 8, 8, 8]     # top, left, bottom, right; or vertical, horizontal
 homogeneous = true      # equally wide start, center and end sections
-icon_size = 20
+icon_size = 20          # 24 by default
 theme = "tokyo-night"
 color_scheme = "dark"   # light, dark or system
 tooltip_trigger = "hover"  # hover or click, see Tooltips
@@ -102,29 +103,44 @@ interval = 3
 label = "[icon=cpu;]{percent}%"
 ```
 
-Options common to all widgets:
+There may be several widgets of the same type, e.g. a `disk_usage` for each
+disk. Only `cpu_usage` must be unique.
+
+Options common to all widgets, except that `playerctl` and its modules have
+labels of their own, and `i3_workspaces` uses the label and the ramp for its
+buttons:
 
 | Option | Description |
 |---|---|
 | `type` | Widget type, see [Widget types](#widget-types) |
 | `label` | Text, with format fields and an optional [specification](#labels) |
 | `ramp` | Labels shown for levels of the widget value, e.g. icons from empty to full |
-| `max_ramp_level` | The value at which the last ramp entry is shown |
+| `max_ramp_level` | The value at which the last ramp entry is shown, 100 by default; `datetime`: 24, `pulse_volume`: `max_volume`, `temperature`: `max_temp`, `fan_speed`: `max_speed`. Ramps for states, e.g. of `wired`, do not use it. |
 | `interval` | Seconds between updates of polling widgets |
 | `relax_interval` | `true` by default, see below |
 | `onclick` | Commands run on click, the first for the left button, the second for the middle one, the third for the right one; `""` skips a button |
 | `onscroll` | Two commands, run on scrolling up and down; `""` does nothing |
-| `width_chars`, `max_width_chars` | Label width, longer labels are ellipsized |
+| `width_chars`, `max_width_chars` | Label width, longer labels are ellipsized. Without `max_width_chars`, labels of more than 100 characters are if there is not enough space. |
 | `tooltip`, `tooltip_trigger` | See [Tooltips](#tooltips) |
 
 Commands are either a string, split like a shell would, or a list of
 arguments, e.g. `onclick = ["pavucontrol", "", ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"]]`.
 
+They replace what the widget itself does: an `onclick` command for a button
+replaces the action of that button only, `onscroll` replaces both directions,
+even if one of its commands is `""`. E.g. a `pulse_volume` with a command for
+the left button still toggles mute on a right click. The buttons of
+`playerctl` keep their actions, `onclick` is for the rest of the widget.
+
+A widget with an invalid option is disabled, and the error is logged. The bar
+does not start with e.g. a text instead of a number in `[bar]`.
+
 To spread the load, widgets polling at the same interval do not wake up
 together: intervals are stretched by at most the interval itself and 2.5
 seconds, e.g. ten widgets set to 3 seconds update every 3 to 5.5 seconds, and
 widgets sharing an interval wake up at different times. Set `relax_interval =
-false` to keep the exact interval. `datetime` always keeps it.
+false` to keep the exact interval. `datetime` always keeps it, and is updated
+at full minutes, hours or days of the local time if the interval is one.
 
 A widget that fails is disabled, and the error is logged, the rest of the bar
 keeps working. Temporary conditions do not disable widgets: a widget is
@@ -133,7 +149,9 @@ shown again once it is back. Widgets reconnect to sway and to the sound
 server, and pick up restarted D-Bus services. Widgets of hardware or
 services that are missing altogether are hidden: `battery` without
 batteries, `wifi` and `wired` without interfaces, `i3_*` widgets without i3
-or sway.
+or sway, `file` without the file. A `backlight` is hidden while the display
+does not respond, `exec_repeat` while its command cannot be started, provided
+that they have worked before.
 
 ### Tooltips
 
@@ -147,7 +165,8 @@ tooltip = "[icon=memory;]{used_gib} of {total_gib} GiB used"
 Tooltips appear on hover, or, with `tooltip_trigger = "click"` in `[bar]`
 or in a widget, on a left click; widgets whose left click does something
 else, e.g. `application` or an `onclick` command, show them on hover. They
-are made when they appear and do not follow later changes. Many widgets have
+are made when they appear and do not follow later changes. Lines longer than
+100 characters are wrapped. Many widgets have
 a default tooltip, `tooltip = ""` turns it off. The `datetime` tooltip is a
 calendar, unless `tooltip` is set. A `tooltip` field in a label or ramp
 specification overrides the option.
@@ -201,15 +220,15 @@ Fields are available in labels. Polling widgets need an `interval`.
 | Type | Options | Fields | Ramp |
 |---|---|---|---|
 | `application` | `app_id` (desktop entry, e.g. `firefox.desktop`) or `app_name`, `files` | `name`, `id` | |
-| `backlight` | `driver` (`acpi` or `ddcci`), `device`, `step` | `percent` | brightness |
+| `backlight` | `driver` (`acpi` or `ddcci`), `device`, `step` (percent, 1 by default) | `percent` | brightness |
 | `battery` | | `percent`, `timeleft`, `status`, `plugged` | pairs of on battery, plugged in |
 | `bluetooth-status` | | `status`, `name`, `alias`, `battery_percent`, `volume_percent` | off, on, connected |
 | `cpu_fq` | | `fq`, `fq_min`, `fq_max` (GHz), `percent` | frequency |
 | `cpu_usage` | | `percent` | usage |
 | `datetime` | | `datetime` | hours of the day |
-| `disk_usage` | `path` | `percent`, `used_gib`, `avail_gib`, `total_gib` | usage |
-| `exec_repeat` | `cmdline`, `timeout` | see below | `ramp_level` |
-| `exec_tail` | `cmdline`, `max_lps` | see below | `ramp_level` |
+| `disk_usage` | `path` (`/` by default) | `path`, `percent`, `used_gib`, `avail_gib`, `total_gib` | usage |
+| `exec_repeat` | `cmdline`, `timeout` (seconds, 30 by default) | see below | `ramp_level` |
+| `exec_tail` | `cmdline`, `max_lps`, `hide_on_exit` | see below | `ramp_level` |
 | `fan_speed` | `path`, `max_speed` | `rpm`, `<chip>/<label>` without `path` | speed |
 | `file` | `path` | see below | `ramp_level` |
 | `i3_kblayout` | `rewrite` | `layout` | |
@@ -217,7 +236,7 @@ Fields are available in labels. Polling widgets need an `interval`.
 | `i3_mode` | `always_show`, `rewrite` | `mode` | |
 | `i3_scratchpad` | `always_show` | `count` | count |
 | `i3_window` | `always_show`, `rewrite` | `title` | |
-| `i3_workspaces` | `always_show`, `max_workspaces`, `scroll_width`, `scroll_speed`, `rewrite` | `name`, `num` | empty, normal, focused, urgent |
+| `i3_workspaces` | `always_show`, `max_workspaces` (10 by default, at most 20), `scroll_width`, `scroll_speed`, `rewrite` | `name`, `num` | empty, normal, focused, urgent |
 | `memory_usage` | | `percent`, `used_mib`, `used_gib`, `avail_mib`, `avail_gib`, `total_mib`, `total_gib` | usage |
 | `network_rate` | `iface` (all by default), `conv_map` | `rate_rx`, `rate_tx`, `unit_rx`, `unit_tx` | |
 | `playerctl` | `player_names`, `modules`, `always_show`, `tick_ms`, `seek_offset` | | |
@@ -236,6 +255,13 @@ Notes:
   `file` the last line of a file. A string `cmdline` is run by the shell. A
   line containing a JSON object provides fields, and `ramp_level` selects the
   ramp entry; any other line is the `label` field.
+- `exec_repeat` stops commands that run for longer than `timeout`. Programs
+  that the command leaves in the background are stopped as well if they keep
+  its output open; redirect it, e.g. `daemon > /dev/null 2>&1 &`, to keep them.
+- `exec_tail` shows at most `max_lps` lines per second, 10 by default, which is
+  the maximum too. Once the command has exited, its last line stays, or, with
+  `hide_on_exit = true`, the widget is hidden. The command is not started
+  again.
 - `temperature` and `fan_speed` show the `path` file as `{temp}` and
   `{rpm}`. Without `path`, `{temp}` is the CPU temperature, `{rpm}` the speed
   of the fastest fan, and other fields name sensors as `psutil` reports them,
@@ -245,8 +271,9 @@ Notes:
 - `wifi` and `wired` use the `iface` interface, or the first one found.
   `wifi` backends: `NetworkManager`, `iwd`, `connman`, `wpa_supplicant` or
   `unmanaged`; `wired` backends: `NetworkManager`, `connman` or `unmanaged`.
-  By default, `auto` picks the network service that is running. Signal
-  strength is mapped to percent as NetworkManager does, -100 to -40 dBm.
+  By default, `auto` picks the network service that is running, also if it
+  starts after the bar. Signal strength is mapped to percent as NetworkManager
+  does, -100 to -40 dBm.
 - `network_rate` units are bytes per second: `B/s`, `KiB/s`, `MiB/s`.
   `conv_map` maps other unit names to their size in bytes.
 - `rewrite` maps regular expressions to replacements, the first expression
@@ -257,8 +284,18 @@ Notes:
   `shuffle`, `play_pause`, `title` (`{artist}`, `{album}`, `{title}`),
   `time` (`{current}`, `{total}`) and `volume` (`{percent}`), see
   `DEFAULT_MODULES` in `src/mehbar/_widgets/playerctl.py`. Without
-  `player_names`, it follows the player that plays.
-- `pulse_volume`: scrolling changes the volume, a right click toggles mute.
+  `player_names`, it follows the player that plays. `seek_offset` is in
+  seconds, 10 by default, `tick_ms` is the time between updates of the time and
+  the title while playing, 500 by default.
+- `always_show` is `true` by default: `i3_mode`, `i3_scratchpad`, `i3_window`
+  and `playerctl` are hidden when there is nothing to show if it is `false`.
+  That of `i3_workspaces` is a list of names of workspaces that are shown even
+  if they do not exist.
+- `scroll_width` limits the width of the `i3_workspaces` buttons, and of the
+  `playerctl` title, in pixels. The rest is reached by scrolling, by
+  `scroll_speed` pixels, 10 by default, unless there is an `onscroll` command.
+- `pulse_volume`: scrolling changes the volume by `volume_delta` percent, 10 by
+  default, a right click toggles mute.
   Scrolling raises each channel up to `max_volume` percent, 100 by default,
   and the widget shows at most that; a louder volume set elsewhere stays.
 - `idle_inhibitor` keeps the screen from blanking and locking while it is
@@ -330,8 +367,8 @@ bundles in the package:
     ./compile-gresources.sh /org/mehbar/themes/tokyo-night examples/tokyo-night src/mehbar/assets/tokyo-night.gresource
 
 The script needs `glib-compile-resources` and, optionally, `svgo` to
-optimize icons. It never modifies the sources. A test checks that the
-bundles are up to date.
+optimize icons. It never modifies the sources. The bundles in the package are
+built without `svgo`: tests compare them with the sources.
 
 ## Backlight
 

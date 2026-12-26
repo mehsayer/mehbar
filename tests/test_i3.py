@@ -9,7 +9,7 @@ pytest.importorskip("i3ipc")
 
 from i3ipc._private import MessageType  # noqa: E402
 
-from mehbar._widgets._i3 import I3Connection, _EventSocket  # noqa: E402
+from mehbar._widgets._i3 import I3Connection, _EventSocket, not_running  # noqa: E402
 
 MAGIC = b"i3-ipc"
 
@@ -258,3 +258,110 @@ def test_closing_during_a_request_frees_the_descriptor():
             sock.close()
 
     asyncio.run(_test())
+
+
+# Connecting
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (FileNotFoundError(), True),
+        (ConnectionRefusedError(), True),
+        # of i3ipc
+        (Exception("Failed to retrieve the i3 or sway IPC socket path"), True),
+        (Exception("something else"), False),
+        (PermissionError(), False),
+    ],
+)
+def test_not_running(error, expected):
+    assert not_running(error) is expected
+
+
+def test_connection_to_a_server(tmp_path, monkeypatch):
+    """Requests, events, and the end of the connection."""
+    path = str(tmp_path / "ipc")
+    monkeypatch.setenv("I3SOCK", path)
+    monkeypatch.setenv("SWAYSOCK", path)
+    writers = []
+
+    async def _serve(reader, writer):
+        writers.append(writer)
+        while header := await reader.read(len(MAGIC) + 8):
+            length, msg_type = struct.unpack("=II", header[len(MAGIC) :])
+            payload = await reader.readexactly(length)
+
+            if msg_type == MessageType.SUBSCRIBE.value:
+                writer.subscribed = json.loads(payload)
+                body = b'{"success": true}'
+            else:
+                body = b'["one", "two"]'
+            writer.write(_header(len(body), msg_type) + body)
+
+    async def _test():
+        server = await asyncio.start_unix_server(_serve, path)
+        conn = await I3Connection().connect()
+        modes = []
+
+        async def _handler(_conn, event):
+            modes.append(event.change)
+
+        conn.on("mode", _handler)
+        main = asyncio.ensure_future(conn.main())
+        assert await conn.get_marks() == ["one", "two"]
+
+        async with asyncio.timeout(5):
+            while not (subs := [w for w in writers if hasattr(w, "subscribed")]):
+                await asyncio.sleep(0.005)
+            assert subs[0].subscribed == ["mode"]
+            subs[0].write(_mode_event("resize"))
+            while not modes:
+                await asyncio.sleep(0.005)
+            assert modes == ["resize"]
+
+            # i3 exits
+            for writer in writers:
+                writer.close()
+            with pytest.raises(EOFError):
+                await main
+
+        conn.close()
+        server.close()
+
+    asyncio.run(_test())
+
+
+def test_subscribing_as_a_request_is_an_error():
+    with pytest.raises(ValueError, match="cannot subscribe"):
+        asyncio.run(I3Connection()._message(MessageType.SUBSCRIBE))
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # of another request, not of i3, and cut off
+        _header(2, MessageType.GET_MARKS.value) + b"[]",
+        b"HTTP/1.1 400 Bad request",
+        _header(10, MessageType.GET_TREE.value) + b"[]",
+    ],
+)
+def test_wrong_reply_breaks_the_connection(reply):
+    async def _test():
+        conn, server = await _client_and_server()
+        loop = asyncio.get_running_loop()
+        request = asyncio.ensure_future(conn._message(MessageType.GET_TREE))
+        await _read_request(loop, server)
+        await loop.sock_sendall(server, reply)
+        server.close()
+
+        with pytest.raises((ConnectionError, EOFError)):
+            await request
+        with pytest.raises(ConnectionError, match="broken"):
+            await conn._message(MessageType.GET_TREE)
+        conn.close()
+
+    asyncio.run(_test())
+
+
+def test_closing_a_connection_that_was_never_made():
+    I3Connection().close()

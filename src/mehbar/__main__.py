@@ -21,7 +21,7 @@ def main() -> int:
         prog="mehbar",
         formatter_class=ArgumentsHelpFormatter,
         description="Mehbar, a highly customizable status bar for Linux",
-        epilog="Command line options override configuration file settings. \nCopyright (c) 2026, Mehsayer",
+        epilog="Command line options override configuration file settings. \nCopyright (c) 2026 Ilya B.",
         suggest_on_error=True,
     )
 
@@ -49,7 +49,7 @@ def main() -> int:
         "--exception-info",
         action="store_true",
         dest="exc_info",
-        help="print exception information to stdout",
+        help="log tracebacks of errors",
     )
 
     parser.add_argument(

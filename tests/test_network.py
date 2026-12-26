@@ -1,9 +1,10 @@
 import copy
+from types import SimpleNamespace
 
 import pytest
 from gi.repository import Gio, GLib
 
-from mehbar._widgets import _net, _wifi, wired
+from mehbar._widgets import _dbus_facade, _net, _wifi, wired
 from mehbar._widgets._bluetooth import BluezBackend
 from mehbar._widgets._dbus_facade import DBusFacade, DBusUnavailable
 from mehbar._widgets._net import NetOptions
@@ -328,3 +329,115 @@ def test_iwd_station_that_vanishes_is_unavailable(iwd):
     iwd.diagnostics = DBusUnavailable("not found")
     # of the last scan
     assert _iwd_rssi(iwd) == -70
+
+
+# The facade, with a fake connection
+
+
+class _Bus:
+    def __init__(self, reply=None, closed=False):
+        self.reply = reply
+        self.closed = closed
+        self.exit_on_close = True
+        self.calls = []
+        self.handlers = {}
+
+    def is_closed(self):
+        return self.closed
+
+    def set_exit_on_close(self, state):
+        self.exit_on_close = state
+
+    def call_sync(self, svc, obj, iface, method, args, reply_type, _flags, timeout, _):
+        assert timeout == DBusFacade.CALL_TIMEOUT_MS
+        self.calls.append((svc, obj, iface, method, args and args.unpack()))
+        if self.reply is not None and reply_type is not None:
+            assert self.reply.is_of_type(reply_type)
+        return self.reply
+
+    def signal_subscribe(self, svc, iface, member, obj, arg0, _flags, handler):
+        self.handlers[5] = ((svc, iface, member, obj, arg0), handler)
+        return 5
+
+    def signal_unsubscribe(self, sub_id):
+        del self.handlers[sub_id]
+
+
+def test_facade_calls():
+    bus = _Bus(GLib.Variant("(v)", (GLib.Variant("i", 5),)))
+    facade = DBusFacade(bus, "org.example.Test")
+    assert facade.get_prop("/a", "org.example.I", "P") == 5
+    assert bus.calls == [
+        (
+            "org.example.Test",
+            "/a",
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            ("org.example.I", "P"),
+        )
+    ]
+
+    objects = {"/a": {"org.example.I": {"P": GLib.Variant("i", 5)}}}
+    bus.reply = GLib.Variant("(a{oa{sa{sv}}})", (objects,))
+    assert facade.get_managed_objects() == {"/a": {"org.example.I": {"P": 5}}}
+
+    bus.reply = None
+    assert facade.call("/a", "org.example.I", "M") == ()
+
+
+def test_facade_signals():
+    bus = _Bus()
+    facade = DBusFacade(bus, "org.example.Test")
+    received = []
+
+    sub_id = facade.signal_subscribe(
+        lambda *args: received.append(args), "I", "M", "/a"
+    )
+    match, handler = bus.handlers[sub_id]
+    assert match == ("org.example.Test", "I", "M", "/a", None)
+    handler(bus, ":1.1", "/a", "I", "M", GLib.Variant("(i)", (5,)))
+    assert received == [("/a", "I", "M", (5,))]
+
+    facade.signal_unsubscribe(sub_id)
+    assert not bus.handlers
+    # once
+    facade.signal_unsubscribe(sub_id)
+
+
+def test_facade_reconnects(monkeypatch):
+    """GLib hands out the closed connection for ever."""
+    new, addresses = _Bus(), []
+
+    def _new_for_address_sync(address, _flags, _observer, _cancellable):
+        addresses.append(address)
+        return new
+
+    fake = SimpleNamespace(
+        bus_get_sync=lambda *_: _Bus(closed=True),
+        dbus_address_get_for_bus_sync=lambda *_: "unix:path=/bus",
+        DBusConnection=SimpleNamespace(new_for_address_sync=_new_for_address_sync),
+        DBusConnectionFlags=Gio.DBusConnectionFlags,
+    )
+    monkeypatch.setattr(_dbus_facade, "Gio", fake)
+    facade = DBusFacade(_Bus(closed=True))
+    assert facade.bus is new and facade.bus is new
+    assert addresses == ["unix:path=/bus"]
+    # the bar does not exit with it
+    assert not new.exit_on_close
+
+
+@pytest.mark.parametrize("path", [None, "", "/"])
+def test_null_paths(path):
+    assert _dbus_facade.is_null_path(path)
+    assert not _dbus_facade.is_null_path("/a")
+
+
+def test_ssids_of_any_encoding():
+    assert _wifi.decode_ssid(b"") is None
+    assert _wifi.decode_ssid(None) is None
+    assert _wifi.decode_ssid(b"Z\xfcrich") == "Z\ufffdrich"
+
+
+def test_errors_of_other_domains_are_not_unavailable():
+    error = GLib.Error.new_literal(GLib.quark_from_string("other"), "bad", 1)
+    assert not DBusFacade(bus=object()).is_unavailable(error)

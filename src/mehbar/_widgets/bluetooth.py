@@ -1,8 +1,7 @@
 import anyio
-from anyio.abc import ObjectSendStream
 
 from mehbar.resource_manager import ResourceManager
-from mehbar.widget import WidgetBase
+from mehbar.widget import RequestQueue, WidgetBase
 
 from ._bluetooth import BluetoothInfo, BluetoothStatus, BluezBackend
 from ._dbus_facade import DBusUnavailable
@@ -25,6 +24,8 @@ class WidgetBluetoothStatus(WidgetBase):
         super().__init__(name, res_mgr)
 
         self.backend = BluezBackend()
+        # to query the status
+        self.requests = RequestQueue(res_mgr.loop, size=1)
 
     def _show(self, info: BluetoothInfo):
         self.set_new_content_i(
@@ -36,69 +37,60 @@ class WidgetBluetoothStatus(WidgetBase):
             volume_percent=info.volume_percent,
         )
 
-    async def _poll(self, sstream: ObjectSendStream):
+    def _changed(self, *_):
+        self.requests.put(None)
+
+    async def _poll(self):
         # the first iteration does not sleep, the status is queried anyway
         await self.sleep_interval()
 
         while await self.sleep_interval():
-            try:
-                sstream.send_nowait(None)
-            except anyio.WouldBlock:
-                pass
+            self.requests.put(None)
 
     async def run(self):
-        sstream, rstream = anyio.create_memory_object_stream[None](1)
-
-        def _notify():
-            try:
-                sstream.send_nowait(None)
-            except (anyio.WouldBlock, anyio.ClosedResourceError):
-                pass
-
-        def _changed(*_):
-            # GTK main thread
-            self.call_soon(_notify)
-
         bus = None
         sub_ids: list[int] = []
         closed_id = 0
 
-        try:
-            async with sstream, rstream, anyio.create_task_group() as grp:
-                grp.start_soon(self._poll, sstream)
+        with self.requests.receive() as requests:
+            try:
+                async with anyio.create_task_group() as grp:
+                    grp.start_soon(self._poll)
 
-                while True:
-                    try:
-                        # connects, also after the bus was restarted, which blocks
-                        new_bus = await anyio.to_thread.run_sync(
-                            lambda: self.backend.bus
-                        )
-                    except DBusUnavailable:
-                        if bus is None:
-                            raise
-                        self._show(BluetoothInfo(BluetoothStatus.OFF))
-                        await anyio.sleep(self.RECONNECT_DELAY)
-                        continue
-
-                    if new_bus is not bus:
-                        # subscriptions are lost with the connection
-                        if bus is not None:
-                            bus.disconnect(closed_id)
-                            self.backend.unsubscribe(sub_ids)
-
-                        bus = new_bus
-                        closed_id = bus.connect("closed", _changed)
-                        sub_ids = self.backend.subscribe(_changed)
-
-                        # before the handler was connected
-                        if bus.is_closed():
+                    while True:
+                        try:
+                            # connects, also after the bus was restarted, which blocks
+                            new_bus = await anyio.to_thread.run_sync(
+                                lambda: self.backend.bus
+                            )
+                        except DBusUnavailable:
+                            if bus is None:
+                                raise
+                            self._show(BluetoothInfo(BluetoothStatus.OFF))
+                            await anyio.sleep(self.RECONNECT_DELAY)
                             continue
 
-                    self._show(await anyio.to_thread.run_sync(self.backend.get_info))
+                        if new_bus is not bus:
+                            # subscriptions are lost with the connection
+                            if bus is not None:
+                                bus.disconnect(closed_id)
+                                self.backend.unsubscribe(sub_ids)
 
-                    await rstream.receive()
-                    await anyio.sleep(self.DEBOUNCE)
-        finally:
-            if bus is not None:
-                bus.disconnect(closed_id)
-                self.backend.unsubscribe(sub_ids)
+                            bus = new_bus
+                            closed_id = bus.connect("closed", self._changed)
+                            sub_ids = self.backend.subscribe(self._changed)
+
+                            # before the handler was connected
+                            if bus.is_closed():
+                                continue
+
+                        self._show(
+                            await anyio.to_thread.run_sync(self.backend.get_info)
+                        )
+
+                        await requests.receive()
+                        await anyio.sleep(self.DEBOUNCE)
+            finally:
+                if bus is not None:
+                    bus.disconnect(closed_id)
+                    self.backend.unsubscribe(sub_ids)

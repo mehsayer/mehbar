@@ -14,7 +14,6 @@ class WidgetApplication(WidgetBase):
 
     TYPE = "application"
     STATIC = True
-    UNIQUE = False
 
     # for applications without an icon
     FALLBACK_ICON = "icontheme://application-x-executable"

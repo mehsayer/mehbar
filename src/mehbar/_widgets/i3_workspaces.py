@@ -2,11 +2,12 @@ import logging
 import re
 from dataclasses import dataclass
 
-from gi.repository import Gtk  # type: ignore
+from gi.repository import Gdk, Gtk  # type: ignore
 from i3ipc import Event, WorkspaceEvent
 
 from mehbar.exceptions import BarConfigError
 from mehbar.resource_manager import ResourceManager
+from mehbar.tools import number_option
 from mehbar.widget import (
     BarWidget,
     HorizontalScroller,
@@ -58,7 +59,13 @@ class I3WorkspaceButton(WidgetBase):
         )
 
         self.add_css_class("i3-workspace")
-        self.onclick_call(1, lambda: self.run_soon(parent.switch_to, self.widget_name))
+
+        # unless there is an 'onclick' command for it
+        if Gdk.BUTTON_PRIMARY not in parent.command_buttons:
+            self.onclick_call(
+                Gdk.BUTTON_PRIMARY,
+                lambda: self.run_soon(parent.switch_to, self.widget_name),
+            )
 
     RAMP_BY_STATE = True
 
@@ -87,7 +94,6 @@ class WidgetI3Workspaces(I3WidgetMixin, RewriteMixin, BarWidget):
 
     MAX_WORKSPACE_CNT = 20
     DEFAULT_MAX_WORKSPACES = 10
-    DEFAULT_SCROLL_SPEED = 10
 
     TYPE = "i3_workspaces"
 
@@ -103,18 +109,23 @@ class WidgetI3Workspaces(I3WidgetMixin, RewriteMixin, BarWidget):
 
         self.always_show = [str(ws_name) for ws_name in always_show]
 
-        max_workspaces = self.cfg.get("max_workspaces", self.DEFAULT_MAX_WORKSPACES)
-        self.max_workspaces = max(1, min(max_workspaces, self.MAX_WORKSPACE_CNT))
+        self.max_workspaces = int(
+            number_option(
+                self.cfg,
+                "max_workspaces",
+                self.DEFAULT_MAX_WORKSPACES,
+                1,
+                self.MAX_WORKSPACE_CNT,
+                clamp=True,
+            )
+        )
 
         self.button_label = self.cfg.get("label", "{name}")
         self.button_ramp = self.cfg.get("ramp") or []
 
-        scroll_width = self.cfg.get("scroll_width", 0)
-        scroll_speed = self.cfg.get("scroll_speed", self.DEFAULT_SCROLL_SPEED)
-
         self.box = Gtk.Box.new(Gtk.Orientation.HORIZONTAL, 0)
-        self.scroller = HorizontalScroller(
-            self.box, scroll_width, scroll_speed, self.guard
+        self.scroller = HorizontalScroller.from_options(
+            self.box, self.cfg, self.guard, wheel=not self.has_scroll_command
         )
         self.viewport = self.scroller.viewport
         self.append(self.scroller)
@@ -125,6 +136,8 @@ class WidgetI3Workspaces(I3WidgetMixin, RewriteMixin, BarWidget):
         # their button alive, and without them Python might free the button on
         # the event loop thread
         self._spare_buttons: list[I3WorkspaceButton] = []
+        # the first one is made here, it reports e.g. an invalid label
+        self._spare_buttons.append(I3WorkspaceButton(self))
         self._updater = IdleUpdater(self.guard(self._apply_states))
 
         # event loop thread only

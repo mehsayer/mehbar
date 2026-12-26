@@ -5,7 +5,6 @@ from mehbar.widget import WidgetBase
 class WidgetStatic(WidgetBase):
     """Shows the label as is, e.g. a separator."""
 
-    UNIQUE = False
     STATIC = True
 
     TYPE = "static"

@@ -1,6 +1,5 @@
 from mehbar.exceptions import BarConfigError
 from mehbar.resource_manager import ResourceManager
-from mehbar.widget import spread_index
 
 from ._net import NetOptions, PolledNetWidget, wireless_interfaces
 from ._wifi import (
@@ -20,7 +19,7 @@ class WidgetWifi(PolledNetWidget):
 
     TYPE = "wifi"
     DEFAULT_TOOLTIP = "{iface}: {ssid} {percent}% {ipv4}"
-    MAX_SIGNAL = 100
+    RAMP_FIRST_OFF = True
 
     BACKEND_MAP = {
         "NetworkManager": NetworkManagerBackend,
@@ -47,7 +46,6 @@ class WidgetWifi(PolledNetWidget):
         "hwaddr",
         "percent",
         "rssi",
-        "ramp",
         "iface",
     ]
 
@@ -70,12 +68,3 @@ class WidgetWifi(PolledNetWidget):
         if info.percent is not None and info.percent >= 0:
             return info.percent
         return -1
-
-    def ramp_index(self, ramp_level: int) -> int | None:
-        if not self.ramp:
-            return None
-
-        if ramp_level < 0 or len(self.ramp) == 1:
-            return 0
-
-        return 1 + spread_index(ramp_level, self.MAX_SIGNAL, len(self.ramp) - 1)

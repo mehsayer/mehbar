@@ -63,6 +63,8 @@ class _Rewriter:
         ({"a": "b"}, "abacus", "bbacus"),
         # expressions match at the start only
         ({"US": "x"}, "English (US)", "English (US)"),
+        ({"(\\w+) .*": "\\1!"}, "English (US)", "English!"),
+        ({"x": "y"}, None, None),
     ],
 )
 def test_rewrite(rules, text, expected):
@@ -162,8 +164,16 @@ def test_widgets_sharing_an_interval_wake_up_apart(make_res_mgr):
         (24, 100, 4, 0),
         (25, 100, 4, 1),
         (99, 100, 4, 3),
+        (100, 100, 4, 3),
         (150, 100, 4, 3),
         (-5, 100, 4, 0),
+        (99.5, 100, 4, 3),
+        # more entries than levels
+        (0, 2, 3, 0),
+        (1, 2, 3, 1),
+        (2, 2, 3, 2),
+        # e.g. of a script
+        (10**400, 100, 4, 3),
     ],
 )
 def test_spread_index(level, max_level, count, index):
